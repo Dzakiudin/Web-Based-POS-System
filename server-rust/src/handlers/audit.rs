@@ -24,10 +24,10 @@ pub async fn get_audit_logs(
     auth: AuthUser,
     Query(query): Query<AuditQuery>,
 ) -> Result<Json<Value>, AppError> {
-    auth.require_permission(&["activity_log.view"])?;
+    auth.require_permission(&["activity_log.view", "audit_log.full"])?;
 
-    let limit = query.limit.unwrap_or(30);
-    let offset = query.offset.unwrap_or(0);
+    let limit = query.limit.unwrap_or(30).clamp(1, 200);
+    let offset = query.offset.unwrap_or(0).max(0);
 
     let rows = sqlx::query(
         r#"

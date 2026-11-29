@@ -192,8 +192,24 @@ pub async fn create_product(
 ) -> Result<Json<Value>, AppError> {
     auth.require_permission(&["product.crud"])?;
 
+    let name = payload.name.trim().to_string();
+    if name.is_empty() || name.len() > 160 {
+        return Err(AppError::BadRequest(
+            "Nama produk wajib diisi (maks 160 karakter)".to_string(),
+        ));
+    }
     let cost_price = payload.cost_price.unwrap_or(Decimal::ZERO);
     let min_stock = payload.min_stock.unwrap_or(5);
+    if payload.price < Decimal::ZERO || cost_price < Decimal::ZERO {
+        return Err(AppError::BadRequest(
+            "Harga jual dan HPP tidak boleh bernilai negatif".to_string(),
+        ));
+    }
+    if payload.stock < 0 || min_stock < 0 {
+        return Err(AppError::BadRequest(
+            "Stok dan batas stok minimum tidak boleh negatif".to_string(),
+        ));
+    }
 
     let row = sqlx::query(
         r#"
@@ -202,7 +218,7 @@ pub async fn create_product(
         RETURNING id, name, sku, barcode, price, "costPrice", stock, "minStock", image, "categoryId", "isActive", "createdAt", "updatedAt"
         "#
     )
-    .bind(payload.name)
+    .bind(name)
     .bind(payload.sku)
     .bind(payload.barcode)
     .bind(payload.price)
@@ -256,6 +272,29 @@ pub async fn update_product(
 ) -> Result<Json<Value>, AppError> {
     auth.require_permission(&["product.crud"])?;
 
+    if let Some(ref n) = payload.name {
+        let t = n.trim();
+        if t.is_empty() || t.len() > 160 {
+            return Err(AppError::BadRequest(
+                "Nama produk wajib diisi (maks 160 karakter)".to_string(),
+            ));
+        }
+    }
+    if payload.price.map(|p| p < Decimal::ZERO).unwrap_or(false)
+        || payload.cost_price.map(|c| c < Decimal::ZERO).unwrap_or(false)
+    {
+        return Err(AppError::BadRequest(
+            "Harga jual dan HPP tidak boleh bernilai negatif".to_string(),
+        ));
+    }
+    if payload.stock.map(|s| s < 0).unwrap_or(false)
+        || payload.min_stock.map(|s| s < 0).unwrap_or(false)
+    {
+        return Err(AppError::BadRequest(
+            "Stok dan batas stok minimum tidak boleh negatif".to_string(),
+        ));
+    }
+
     let row = sqlx::query(
         r#"
         UPDATE products
@@ -274,7 +313,7 @@ pub async fn update_product(
         RETURNING id, name, price, stock
         "#
     )
-    .bind(payload.name)
+    .bind(payload.name.map(|s| s.trim().to_string()))
     .bind(payload.sku)
     .bind(payload.barcode)
     .bind(payload.price)
@@ -392,8 +431,14 @@ pub async fn create_variant(
 ) -> Result<Json<ProductVariant>, AppError> {
     auth.require_permission(&["product.crud"])?;
 
+    let name = payload.name.trim().to_string();
     let cost_price = payload.cost_price.unwrap_or(Decimal::ZERO);
     let stock = payload.stock.unwrap_or(0);
+    if name.is_empty() || payload.price < Decimal::ZERO || cost_price < Decimal::ZERO || stock < 0 {
+        return Err(AppError::BadRequest(
+            "Nama varian wajib diisi dan harga/HPP/stok tidak boleh negatif".to_string(),
+        ));
+    }
 
     let variant = sqlx::query_as::<_, ProductVariant>(
         r#"
@@ -403,7 +448,7 @@ pub async fn create_variant(
         "#
     )
     .bind(product_id)
-    .bind(payload.name)
+    .bind(name)
     .bind(payload.sku)
     .bind(payload.price)
     .bind(cost_price)
@@ -417,28 +462,35 @@ pub async fn create_variant(
 pub async fn update_variant(
     State(state): State<SharedState>,
     auth: AuthUser,
-    Path((_product_id, variant_id)): Path<(i32, i32)>,
+    Path((product_id, variant_id)): Path<(i32, i32)>,
     Json(payload): Json<CreateVariantRequest>,
 ) -> Result<Json<ProductVariant>, AppError> {
     auth.require_permission(&["product.crud"])?;
 
+    let name = payload.name.trim().to_string();
     let cost_price = payload.cost_price.unwrap_or(Decimal::ZERO);
     let stock = payload.stock.unwrap_or(0);
+    if name.is_empty() || payload.price < Decimal::ZERO || cost_price < Decimal::ZERO || stock < 0 {
+        return Err(AppError::BadRequest(
+            "Nama varian wajib diisi dan harga/HPP/stok tidak boleh negatif".to_string(),
+        ));
+    }
 
     let variant = sqlx::query_as::<_, ProductVariant>(
         r#"
         UPDATE product_variants
         SET name = $1, sku = $2, price = $3, "costPrice" = $4, stock = $5, "updatedAt" = NOW()
-        WHERE id = $6
+        WHERE id = $6 AND "productId" = $7
         RETURNING id, "productId", name, sku, price, "costPrice", stock, "isActive", "createdAt", "updatedAt"
         "#
     )
-    .bind(payload.name)
+    .bind(name)
     .bind(payload.sku)
     .bind(payload.price)
     .bind(cost_price)
     .bind(stock)
     .bind(variant_id)
+    .bind(product_id)
     .fetch_optional(&state.db)
     .await?
     .ok_or_else(|| AppError::NotFound("Variant not found".to_string()))?;
@@ -449,7 +501,7 @@ pub async fn update_variant(
 pub async fn delete_variant(
     State(state): State<SharedState>,
     auth: AuthUser,
-    Path((_product_id, variant_id)): Path<(i32, i32)>,
+    Path((product_id, variant_id)): Path<(i32, i32)>,
 ) -> Result<Json<Value>, AppError> {
     auth.require_permission(&["product.crud"])?;
 
@@ -457,9 +509,10 @@ pub async fn delete_variant(
         r#"
         UPDATE product_variants
         SET "isActive" = false, "updatedAt" = NOW()
-        WHERE id = $1
+        WHERE id = $1 AND "productId" = $2
         "#,
-        variant_id
+        variant_id,
+        product_id
     )
     .execute(&state.db)
     .await?

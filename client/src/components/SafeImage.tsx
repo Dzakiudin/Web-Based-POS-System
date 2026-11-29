@@ -1,13 +1,70 @@
 import React, { useEffect, useState } from 'react';
 import { resolveUploadUrl } from '../lib/storeSettings';
+import { getServerBaseUrl } from '../lib/axios';
 
-// Global memory cache for resolved image blobs across re-renders
+// Bounded LRU memory cache for resolved same-origin/backend image blobs (prevents memory leaks on long sessions)
+const MAX_BLOB_CACHE_SIZE = 150;
 const blobCache = new Map<string, string>();
 const inFlightRequests = new Map<string, Promise<string>>();
 
+const setBlobCache = (key: string, objectUrl: string) => {
+    if (blobCache.has(key)) {
+        blobCache.delete(key);
+    }
+    blobCache.set(key, objectUrl);
+    while (blobCache.size > MAX_BLOB_CACHE_SIZE) {
+        const oldest = blobCache.entries().next().value as [string, string] | undefined;
+        if (!oldest) break;
+        blobCache.delete(oldest[0]);
+        if (oldest[1].startsWith('blob:')) {
+            try {
+                URL.revokeObjectURL(oldest[1]);
+            } catch {
+                // Ignore revoke errors
+            }
+        }
+    }
+};
+
+const getBlobCache = (key: string): string | undefined => {
+    const val = blobCache.get(key);
+    if (val !== undefined) {
+        // Refresh recency for LRU
+        blobCache.delete(key);
+        blobCache.set(key, val);
+    }
+    return val;
+};
+
 /**
- * Fetches an image URL using native fetch with 'ngrok-skip-browser-warning' header,
- * converting it to a local blob: URL that Android WebViews can render without interstitial errors.
+ * Returns true ONLY when the URL points to our own backend origin (relative path or matching server base URL).
+ * Third-party image hosts MUST NOT receive custom headers or auth credentials.
+ */
+const isTrustedBackendOrigin = (url: string): boolean => {
+    if (url.startsWith('/')) return true;
+    try {
+        const targetOrigin = new URL(url).origin;
+        const allowedOrigins = new Set<string>();
+        if (typeof window !== 'undefined' && window.location?.origin) {
+            allowedOrigins.add(window.location.origin);
+        }
+        const serverBase = getServerBaseUrl();
+        if (serverBase) {
+            try {
+                allowedOrigins.add(new URL(serverBase).origin);
+            } catch {
+                // Ignore relative base URL
+            }
+        }
+        return allowedOrigins.has(targetOrigin);
+    } catch {
+        return false;
+    }
+};
+
+/**
+ * Fetches a same-backend image URL with 'ngrok-skip-browser-warning' header (NEVER sending JWT Authorization)
+ * so Android WebViews bypass ngrok interstitial pages. External third-party URLs are returned directly.
  */
 export const fetchImageAsBlobUrl = async (rawUrl: string): Promise<string> => {
     const fullUrl = resolveUploadUrl(rawUrl);
@@ -18,9 +75,15 @@ export const fetchImageAsBlobUrl = async (rawUrl: string): Promise<string> => {
         return fullUrl;
     }
 
-    // Check existing in-memory cache
-    if (blobCache.has(fullUrl)) {
-        return blobCache.get(fullUrl)!;
+    // Never proxy/attach custom headers to third-party image hosts
+    if (!isTrustedBackendOrigin(fullUrl)) {
+        return fullUrl;
+    }
+
+    // Check existing in-memory LRU cache
+    const cached = getBlobCache(fullUrl);
+    if (cached) {
+        return cached;
     }
 
     // De-duplicate concurrent requests for the exact same image
@@ -30,17 +93,11 @@ export const fetchImageAsBlobUrl = async (rawUrl: string): Promise<string> => {
 
     const fetchPromise = (async () => {
         try {
-            const token = typeof localStorage !== 'undefined' ? localStorage.getItem('token') : null;
-            const headers: Record<string, string> = {
-                'ngrok-skip-browser-warning': 'true',
-            };
-            if (token) {
-                headers['Authorization'] = `Bearer ${token}`;
-            }
-
             const response = await fetch(fullUrl, {
                 method: 'GET',
-                headers,
+                headers: {
+                    'ngrok-skip-browser-warning': 'true',
+                },
             });
 
             if (!response.ok) {
@@ -54,7 +111,7 @@ export const fetchImageAsBlobUrl = async (rawUrl: string): Promise<string> => {
             }
 
             const objectUrl = URL.createObjectURL(blob);
-            blobCache.set(fullUrl, objectUrl);
+            setBlobCache(fullUrl, objectUrl);
             return objectUrl;
         } catch (err) {
             console.warn('[SafeImage] Failed to convert image to blob, falling back to direct URL:', err);
@@ -76,8 +133,10 @@ export const useSafeImageSrc = (rawUrl?: string | null): string | null => {
         if (!rawUrl) return null;
         const full = resolveUploadUrl(rawUrl);
         if (!full) return null;
-        if (full.startsWith('data:') || full.startsWith('blob:')) return full;
-        return blobCache.get(full) || null;
+        if (full.startsWith('data:') || full.startsWith('blob:') || !isTrustedBackendOrigin(full)) {
+            return full;
+        }
+        return getBlobCache(full) || null;
     });
 
     useEffect(() => {
@@ -92,13 +151,14 @@ export const useSafeImageSrc = (rawUrl?: string | null): string | null => {
             return;
         }
 
-        if (fullUrl.startsWith('data:') || fullUrl.startsWith('blob:')) {
+        if (fullUrl.startsWith('data:') || fullUrl.startsWith('blob:') || !isTrustedBackendOrigin(fullUrl)) {
             setSrc(fullUrl);
             return;
         }
 
-        if (blobCache.has(fullUrl)) {
-            setSrc(blobCache.get(fullUrl)!);
+        const cached = getBlobCache(fullUrl);
+        if (cached) {
+            setSrc(cached);
             return;
         }
 
@@ -123,8 +183,8 @@ export interface SafeImageProps extends Omit<React.ImgHTMLAttributes<HTMLImageEl
 }
 
 /**
- * Safe drop-in replacement for <img> tags that guarantees images bypass
- * ngrok browser warning interstitials and CORS restrictions on mobile Android WebViews.
+ * Safe drop-in replacement for <img> tags that guarantees same-backend images bypass
+ * ngrok browser warning interstitials while keeping third-party image loads credential-free.
  */
 export const SafeImage: React.FC<SafeImageProps> = ({
     src: rawSrc,
@@ -133,6 +193,7 @@ export const SafeImage: React.FC<SafeImageProps> = ({
     style,
     fallback,
     onError,
+    referrerPolicy = 'no-referrer',
     ...props
 }) => {
     const safeSrc = useSafeImageSrc(rawSrc);
@@ -148,7 +209,6 @@ export const SafeImage: React.FC<SafeImageProps> = ({
     }
 
     if (!safeSrc) {
-        // Subtle placeholder while fetching binary blob
         return (
             <div
                 className={`animate-pulse bg-zinc-100 ${className || ''}`}
@@ -164,6 +224,7 @@ export const SafeImage: React.FC<SafeImageProps> = ({
             alt={alt}
             className={className}
             style={style}
+            referrerPolicy={referrerPolicy}
             onError={(e) => {
                 setHasError(true);
                 onError?.(e);

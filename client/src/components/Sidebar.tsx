@@ -15,6 +15,10 @@ import {
     Percent,
     ShieldCheck,
     Settings,
+    Sparkles,
+    Truck,
+    HandCoins,
+    Receipt,
 } from 'lucide-react';
 import { SideNavSection, SideNavItem } from '@astryxdesign/core/SideNav';
 import { useAuth } from '../context/AuthContext';
@@ -38,6 +42,7 @@ const NAV_SECTIONS: NavSectionDef[] = [
             { path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard, perms: ['report.view', 'transaction.create'] },
             { path: '/transactions', label: 'Kasir', icon: ShoppingCart, perms: ['transaction.create'] },
             { path: '/transaction-history', label: 'Riwayat', icon: ReceiptText, perms: ['transaction.view_own', 'void.transaction', 'refund.process'] },
+            { path: '/ai-assistant', label: 'AI Asisten', icon: Sparkles, perms: ['report.view', 'transaction.create'] },
         ],
     },
     {
@@ -45,13 +50,16 @@ const NAV_SECTIONS: NavSectionDef[] = [
         items: [
             { path: '/products', label: 'Produk', icon: Package, perms: ['product.view', 'product.crud'] },
             { path: '/categories', label: 'Kategori', icon: Tags, perms: ['category.manage'] },
-            { path: '/inventory', label: 'Stok', icon: Warehouse, perms: ['stock.view', 'stock.in_out', 'stock.opname'] },
+            { path: '/inventory', label: 'Stok & Expired', icon: Warehouse, perms: ['stock.view', 'stock.in_out', 'stock.opname'] },
+            { path: '/suppliers', label: 'Supplier & PO', icon: Truck, perms: ['stock.view', 'stock.in_out', 'product.crud'] },
         ],
     },
     {
         title: 'Manajemen',
         items: [
             { path: '/customers', label: 'Pelanggan', icon: Users, perms: ['customer.select', 'customer.manage'] },
+            { path: '/debts', label: 'Kasbon', icon: HandCoins, perms: ['customer.select', 'customer.manage', 'transaction.create'] },
+            { path: '/expenses', label: 'Laba Rugi & Biaya', icon: Receipt, perms: ['report.view', 'cash.reconcile'] },
             { path: '/vouchers', label: 'Voucher', icon: Ticket, perms: ['discount.manage'] },
             { path: '/cash-management', label: 'Kas', icon: Wallet, perms: ['cash.open_shift', 'cash.reconcile'] },
             { path: '/employees', label: 'Karyawan', icon: UserCog, perms: ['user.create_cashier', 'role.manage'] },

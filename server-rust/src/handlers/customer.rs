@@ -13,8 +13,15 @@ use sqlx::Row;
 
 pub async fn get_customers(
     State(state): State<SharedState>,
-    _auth: AuthUser,
+    auth: AuthUser,
 ) -> Result<Json<Value>, AppError> {
+    auth.require_permission(&[
+        "customer.select",
+        "customer.manage",
+        "transaction.create",
+        "report.view",
+    ])?;
+
     let rows = sqlx::query(
         r#"
         SELECT c.id, c.name, c.email, c.address, c.phone, c."loyaltyPoints",
@@ -23,6 +30,7 @@ pub async fn get_customers(
                COUNT(s.id) as sales_count
         FROM customers c
         LEFT JOIN sales s ON c.id = s."customerId"
+        WHERE COALESCE(c."isActive", true) = true
         GROUP BY c.id
         ORDER BY c.name ASC
         "#,
@@ -54,14 +62,21 @@ pub async fn get_customers(
 
 pub async fn get_customer(
     State(state): State<SharedState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Path(id): Path<i32>,
 ) -> Result<Json<Customer>, AppError> {
+    auth.require_permission(&[
+        "customer.select",
+        "customer.manage",
+        "transaction.create",
+        "report.view",
+    ])?;
+
     let customer = sqlx::query_as::<_, Customer>(
         r#"
         SELECT id, name, email, address, phone, "loyaltyPoints", "membershipTier"::text as "membershipTier", "totalSpent", "createdAt", "updatedAt"
         FROM customers
-        WHERE id = $1
+        WHERE id = $1 AND COALESCE("isActive", true) = true
         "#,
     )
     .bind(id)
@@ -74,32 +89,64 @@ pub async fn get_customer(
 
 pub async fn create_customer(
     State(state): State<SharedState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Json(payload): Json<CreateCustomerRequest>,
 ) -> Result<Json<Customer>, AppError> {
+    auth.require_permission(&["customer.manage", "customer.select", "transaction.create"])?;
+
+    let name = payload.name.trim().to_string();
+    if name.is_empty() || name.len() > 120 {
+        return Err(AppError::BadRequest(
+            "Nama pelanggan wajib diisi (maks 120 karakter)".to_string(),
+        ));
+    }
+
     let customer = sqlx::query_as::<_, Customer>(
         r#"
-        INSERT INTO customers (name, email, phone, address, "loyaltyPoints", "membershipTier", "totalSpent", "updatedAt")
-        VALUES ($1, $2, $3, $4, 0, 'BRONZE'::"MembershipTier", 0, NOW())
+        INSERT INTO customers (name, email, phone, address, "loyaltyPoints", "membershipTier", "totalSpent", "isActive", "updatedAt")
+        VALUES ($1, $2, $3, $4, 0, 'BRONZE'::"MembershipTier", 0, true, NOW())
         RETURNING id, name, email, address, phone, "loyaltyPoints", "membershipTier"::text as "membershipTier", "totalSpent", "createdAt", "updatedAt"
         "#,
     )
-    .bind(payload.name)
+    .bind(&name)
     .bind(payload.email)
     .bind(payload.phone)
     .bind(payload.address)
     .fetch_one(&state.db)
     .await?;
 
+    if let Err(e) = sqlx::query(
+        r#"INSERT INTO audit_logs ("userId", action, entity, "entityId", details) VALUES ($1, 'CREATE', 'Customer', $2, $3)"#,
+    )
+    .bind(auth.id)
+    .bind(customer.id)
+    .bind(json!({ "name": customer.name }).to_string())
+    .execute(&state.db)
+    .await
+    {
+        tracing::warn!("Failed to write audit log for create_customer: {:?}", e);
+    }
+
     Ok(Json(customer))
 }
 
 pub async fn update_customer(
     State(state): State<SharedState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Path(id): Path<i32>,
     Json(payload): Json<UpdateCustomerRequest>,
 ) -> Result<Json<Customer>, AppError> {
+    auth.require_permission(&["customer.manage"])?;
+
+    if let Some(ref n) = payload.name {
+        let trimmed = n.trim();
+        if trimmed.is_empty() || trimmed.len() > 120 {
+            return Err(AppError::BadRequest(
+                "Nama pelanggan wajib diisi (maks 120 karakter)".to_string(),
+            ));
+        }
+    }
+
     let customer = sqlx::query_as::<_, Customer>(
         r#"
         UPDATE customers
@@ -108,11 +155,11 @@ pub async fn update_customer(
             phone = COALESCE($3, phone),
             address = COALESCE($4, address),
             "updatedAt" = NOW()
-        WHERE id = $5
+        WHERE id = $5 AND COALESCE("isActive", true) = true
         RETURNING id, name, email, address, phone, "loyaltyPoints", "membershipTier"::text as "membershipTier", "totalSpent", "createdAt", "updatedAt"
         "#,
     )
-    .bind(payload.name)
+    .bind(payload.name.map(|s| s.trim().to_string()))
     .bind(payload.email)
     .bind(payload.phone)
     .bind(payload.address)
@@ -121,21 +168,65 @@ pub async fn update_customer(
     .await?
     .ok_or_else(|| AppError::NotFound("Customer not found".to_string()))?;
 
+    if let Err(e) = sqlx::query(
+        r#"INSERT INTO audit_logs ("userId", action, entity, "entityId", details) VALUES ($1, 'UPDATE', 'Customer', $2, $3)"#,
+    )
+    .bind(auth.id)
+    .bind(customer.id)
+    .bind(json!({ "name": customer.name }).to_string())
+    .execute(&state.db)
+    .await
+    {
+        tracing::warn!("Failed to write audit log for update_customer: {:?}", e);
+    }
+
     Ok(Json(customer))
 }
 
 pub async fn delete_customer(
     State(state): State<SharedState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Path(id): Path<i32>,
 ) -> Result<Json<Value>, AppError> {
-    let rows_affected = sqlx::query!("DELETE FROM customers WHERE id = $1", id)
-        .execute(&state.db)
-        .await?
-        .rows_affected();
+    auth.require_permission(&["customer.manage"])?;
+
+    // Guard financial integrity: never delete/deactivate a customer who still has unpaid kasbon
+    let unpaid_debts: i64 = sqlx::query_scalar(
+        r#"SELECT COUNT(*) FROM customer_debts WHERE "customerId" = $1 AND status != 'PAID'"#,
+    )
+    .bind(id)
+    .fetch_one(&state.db)
+    .await?;
+
+    if unpaid_debts > 0 {
+        return Err(AppError::BadRequest(
+            "Pelanggan masih memiliki kasbon aktif yang belum lunas dan tidak dapat dihapus".to_string(),
+        ));
+    }
+
+    // Soft delete to preserve sales history & debt payment ledger
+    let rows_affected = sqlx::query(
+        r#"UPDATE customers SET "isActive" = false, "updatedAt" = NOW() WHERE id = $1 AND COALESCE("isActive", true) = true"#,
+    )
+    .bind(id)
+    .execute(&state.db)
+    .await?
+    .rows_affected();
 
     if rows_affected == 0 {
         return Err(AppError::NotFound("Customer not found".to_string()));
+    }
+
+    if let Err(e) = sqlx::query(
+        r#"INSERT INTO audit_logs ("userId", action, entity, "entityId", details) VALUES ($1, 'DELETE', 'Customer', $2, $3)"#,
+    )
+    .bind(auth.id)
+    .bind(id)
+    .bind(json!({ "status": "DEACTIVATED" }).to_string())
+    .execute(&state.db)
+    .await
+    {
+        tracing::warn!("Failed to write audit log for delete_customer: {:?}", e);
     }
 
     Ok(Json(json!({ "message": "Customer deleted successfully" })))

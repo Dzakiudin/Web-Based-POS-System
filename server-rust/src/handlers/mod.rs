@@ -1,13 +1,17 @@
+pub mod ai;
 pub mod audit;
 pub mod auth;
 pub mod cash;
 pub mod category;
 pub mod customer;
+pub mod debt;
 pub mod discount;
+pub mod expense;
 pub mod product;
 pub mod report;
 pub mod sale;
 pub mod settings;
 pub mod stock;
+pub mod supplier;
 pub mod user;
 pub mod voucher;

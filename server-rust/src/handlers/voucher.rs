@@ -19,13 +19,16 @@ fn generate_voucher_code() -> String {
 
 pub async fn get_vouchers(
     State(state): State<SharedState>,
-    _auth: AuthUser,
+    auth: AuthUser,
 ) -> Result<Json<Vec<Voucher>>, AppError> {
+    auth.require_permission(&["discount.manage", "transaction.create"])?;
+
     let vouchers = sqlx::query_as::<_, Voucher>(
         r#"
         SELECT id, code, "customerId", "discountId", "isUsed", "usedAt", "expiresAt", "createdAt"
         FROM vouchers
         ORDER BY id DESC
+        LIMIT 200
         "#,
     )
     .fetch_all(&state.db)
@@ -121,9 +124,11 @@ pub async fn validate_voucher(
 
 pub async fn use_voucher(
     State(state): State<SharedState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Path(id): Path<i32>,
 ) -> Result<Json<Value>, AppError> {
+    auth.require_permission(&["discount.manage", "transaction.create"])?;
+
     let rows_affected = sqlx::query!(
         r#"
         UPDATE vouchers
@@ -138,6 +143,18 @@ pub async fn use_voucher(
 
     if rows_affected == 0 {
         return Err(AppError::BadRequest("Voucher already used or not found".to_string()));
+    }
+
+    if let Err(e) = sqlx::query(
+        r#"INSERT INTO audit_logs ("userId", action, entity, "entityId", details) VALUES ($1, 'UPDATE', 'Voucher', $2, $3)"#,
+    )
+    .bind(auth.id)
+    .bind(id)
+    .bind(json!({ "status": "USED" }).to_string())
+    .execute(&state.db)
+    .await
+    {
+        tracing::warn!("Failed to write audit log for use_voucher: {:?}", e);
     }
 
     Ok(Json(json!({ "message": "Voucher marked as used" })))

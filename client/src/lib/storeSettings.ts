@@ -20,6 +20,19 @@ export interface StoreSettings {
     requireOpenShift: boolean;
     taxRate: number;
     serviceChargeRate: number;
+    aiProvider: 'local' | 'gemini' | 'openai' | 'ollama';
+    aiApiKey: string;
+    aiApiKeyMasked?: string;
+    hasAiApiKey: boolean;
+    aiModel: string;
+    aiBaseUrl: string;
+    telegramBotToken: string;
+    telegramBotTokenMasked?: string;
+    hasTelegramBotToken: boolean;
+    telegramChatId: string;
+    telegramNotifyShiftClose: boolean;
+    telegramNotifyAnomaly: boolean;
+    ownerWhatsapp: string;
 }
 
 const STORAGE_KEY = 'pos_store_settings_v2';
@@ -44,6 +57,17 @@ export const DEFAULT_STORE_SETTINGS: StoreSettings = {
     requireOpenShift: false,
     taxRate: 0,
     serviceChargeRate: 0,
+    aiProvider: 'local',
+    aiApiKey: '',
+    hasAiApiKey: false,
+    aiModel: 'gemini-2.5-flash',
+    aiBaseUrl: '',
+    telegramBotToken: '',
+    hasTelegramBotToken: false,
+    telegramChatId: '',
+    telegramNotifyShiftClose: false,
+    telegramNotifyAnomaly: false,
+    ownerWhatsapp: '',
 };
 
 export const resolveUploadUrl = (url?: string | null): string | null => {
@@ -80,6 +104,25 @@ const normalizeSettings = (raw: any, fallback: StoreSettings = DEFAULT_STORE_SET
         serviceChargeRate: Number.isFinite(Number(raw?.serviceChargeRate))
             ? Math.max(0, Math.min(100, Number(raw.serviceChargeRate)))
             : 0,
+        aiProvider:
+            raw?.aiProvider === 'gemini' || raw?.aiProvider === 'openai' || raw?.aiProvider === 'ollama'
+                ? raw.aiProvider
+                : 'local',
+        aiApiKey: '',
+        aiApiKeyMasked: typeof raw?.aiApiKeyMasked === 'string' ? raw.aiApiKeyMasked : fallback.aiApiKeyMasked || '',
+        hasAiApiKey: Boolean(raw?.hasAiApiKey),
+        aiModel: typeof raw?.aiModel === 'string' && raw.aiModel.trim() ? raw.aiModel : 'gemini-2.5-flash',
+        aiBaseUrl: typeof raw?.aiBaseUrl === 'string' ? raw.aiBaseUrl : '',
+        telegramBotToken: '',
+        telegramBotTokenMasked:
+            typeof raw?.telegramBotTokenMasked === 'string'
+                ? raw.telegramBotTokenMasked
+                : fallback.telegramBotTokenMasked || '',
+        hasTelegramBotToken: Boolean(raw?.hasTelegramBotToken),
+        telegramChatId: typeof raw?.telegramChatId === 'string' ? raw.telegramChatId : '',
+        telegramNotifyShiftClose: Boolean(raw?.telegramNotifyShiftClose),
+        telegramNotifyAnomaly: Boolean(raw?.telegramNotifyAnomaly),
+        ownerWhatsapp: typeof raw?.ownerWhatsapp === 'string' ? raw.ownerWhatsapp : '',
     };
 };
 
@@ -95,7 +138,13 @@ export const getCachedStoreSettings = (): StoreSettings => {
 
 export const saveCachedStoreSettings = (settings: StoreSettings): void => {
     try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+        // Never persist plaintext API keys or bot tokens in localStorage
+        const safeCopy: StoreSettings = {
+            ...settings,
+            aiApiKey: '',
+            telegramBotToken: '',
+        };
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(safeCopy));
     } catch {
         // Ignore storage quota errors
     }
@@ -146,6 +195,15 @@ export const updateStoreSettingsApi = async (settings: StoreSettings): Promise<S
         requireOpenShift: settings.requireOpenShift,
         taxRate: settings.taxRate,
         serviceChargeRate: settings.serviceChargeRate,
+        aiProvider: settings.aiProvider,
+        aiApiKey: settings.aiApiKey || undefined,
+        aiModel: settings.aiModel,
+        aiBaseUrl: settings.aiBaseUrl || undefined,
+        telegramBotToken: settings.telegramBotToken || undefined,
+        telegramChatId: settings.telegramChatId || undefined,
+        telegramNotifyShiftClose: settings.telegramNotifyShiftClose,
+        telegramNotifyAnomaly: settings.telegramNotifyAnomaly,
+        ownerWhatsapp: settings.ownerWhatsapp || undefined,
     });
     const saved = normalizeSettings(r.data, settings);
     saveCachedStoreSettings(saved);

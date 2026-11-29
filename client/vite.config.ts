@@ -8,7 +8,7 @@ export default defineConfig({
     preserveSymlinks: true,
   },
   build: {
-    cssMinify: false,
+    cssMinify: 'esbuild',
     rollupOptions: {
       output: {
         manualChunks(id) {

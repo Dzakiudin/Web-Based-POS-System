@@ -1,4 +1,4 @@
-import { useState, useEffect, lazy, Suspense } from 'react';
+import { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
     Search, ShoppingCart, Plus, Minus, Trash2, Tag, CheckCircle2,
@@ -153,7 +153,13 @@ export const Transactions = () => {
 
     const [mobileCartOpen, setMobileCartOpen] = useState(false);
     const [showCheckout, setShowCheckout] = useState(false);
-    const [paymentMethod, setPaymentMethod] = useState<'CASH' | 'QRIS' | 'TRANSFER'>('CASH');
+    const [paymentMethod, setPaymentMethod] = useState<'CASH' | 'QRIS' | 'TRANSFER' | 'KASBON'>('CASH');
+    const [kasbonDueDate, setKasbonDueDate] = useState<string>(() => {
+        const d = new Date();
+        d.setDate(d.getDate() + 14);
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    });
+    const [cartSuggestions, setCartSuggestions] = useState<any[]>([]);
     const [cashPaid, setCashPaid] = useState<number>(0);
     const [paymentRef, setPaymentRef] = useState('');
     const [isProcessing, setIsProcessing] = useState(false);
@@ -190,8 +196,13 @@ export const Transactions = () => {
     }, [heldOrders]);
 
     // Enhanced Payment States
+    const checkoutIdempotencyKeyRef = useRef<string | null>(null);
     const [selectedTransferBank, setSelectedTransferBank] = useState<string>('');
     const [copiedAccount, setCopiedAccount] = useState<string | null>(null);
+
+    useEffect(() => {
+        checkoutIdempotencyKeyRef.current = null;
+    }, [cart, selectedCustomerId, paymentMethod]);
 
     const [promoCode, setPromoCode] = useState('');
     const [orderPromoRules, setOrderPromoRules] = useState<DiscountRule[]>([]);
@@ -570,6 +581,20 @@ export const Transactions = () => {
     const totalItems = cart.reduce((sum, i) => sum + i.quantity, 0);
     const change = paymentMethod === 'CASH' ? Math.max(0, cashPaid - grandTotal) : 0;
 
+    useEffect(() => {
+        const ids = cart.map((i) => i.id);
+        if (ids.length === 0) {
+            setCartSuggestions([]);
+            return;
+        }
+        const timer = setTimeout(() => {
+            api.post('/ai/cart-suggestions', { productIds: ids })
+                .then((r) => setCartSuggestions(Array.isArray(r.data) ? r.data : []))
+                .catch(() => setCartSuggestions([]));
+        }, 250);
+        return () => clearTimeout(timer);
+    }, [cart.map((i) => i.id).join(',')]);
+
     const openCheckout = () => {
         if (settings.requireOpenShift && !hasActiveShift) {
             sound.playWarning();
@@ -615,6 +640,10 @@ export const Transactions = () => {
             toast.error('Nominal pembayaran tunai kurang dari total');
             return;
         }
+        if (paymentMethod === 'KASBON' && !selectedCustomerId) {
+            toast.error('Transaksi Kasbon wajib memilih Pelanggan terlebih dahulu');
+            return;
+        }
         setIsProcessing(true);
         try {
             const mappedMethod = paymentMethod === 'TRANSFER' ? 'EWALLET' : paymentMethod;
@@ -624,13 +653,25 @@ export const Transactions = () => {
             } else if (paymentMethod === 'TRANSFER') {
                 const bankLabel = selectedTransferBank || settings.paymentAccounts[0]?.bank || 'Bank';
                 finalReference = `Transfer ${bankLabel}${finalReference ? ` · ${finalReference}` : ''}`;
+            } else if (paymentMethod === 'KASBON') {
+                finalReference = `Kasbon Tempo${kasbonDueDate ? ` (JT ${kasbonDueDate})` : ''}${finalReference ? ` · ${finalReference}` : ''}`;
             }
 
+            if (!checkoutIdempotencyKeyRef.current) {
+                checkoutIdempotencyKeyRef.current =
+                    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+                        ? crypto.randomUUID()
+                        : `pos-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+            }
+            const idempotencyKey = checkoutIdempotencyKeyRef.current;
+
             const payload = {
+                idempotencyKey,
                 totalPrice: subtotalAfterItemDiscount,
                 discountAmount: promoAmount,
                 finalPrice: grandTotal,
                 customerId: selectedCustomerId ? Number(selectedCustomerId) : null,
+                dueDate: paymentMethod === 'KASBON' && kasbonDueDate ? kasbonDueDate : undefined,
                 voucherCode: activePromo?.code || null,
                 voucherId: activePromo?.voucherId || null,
                 discountId: !activePromo?.voucherId ? activePromo?.id || null : null,
@@ -657,7 +698,10 @@ export const Transactions = () => {
                     },
                 ],
             };
-            const r = await api.post('/sales', payload);
+            const r = await api.post('/sales', payload, {
+                headers: { 'Idempotency-Key': idempotencyKey },
+            });
+            checkoutIdempotencyKeyRef.current = null;
             sound.playSuccess();
             setSuccessSale({
                 ...r.data,
@@ -966,6 +1010,51 @@ export const Transactions = () => {
                     ) : (
                         <div style={{ padding: '36px 0' }}>
                             <EmptyState title="Keranjang kosong" description="Ketuk produk untuk menambahkan ke pesanan." isCompact />
+                        </div>
+                    )}
+
+                    {cart.length > 0 && cartSuggestions.length > 0 && (
+                        <div
+                            style={{
+                                marginTop: 6,
+                                padding: '8px 10px',
+                                borderRadius: 10,
+                                backgroundColor: '#f8fafc',
+                                border: '1px dashed #cbd5e1',
+                            }}
+                        >
+                            <div style={{ fontSize: 11, fontWeight: 700, color: '#475569', marginBottom: 6 }}>
+                                Rekomendasi Tambahan (Cross-Sell)
+                            </div>
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                                {cartSuggestions.map((sug) => (
+                                    <button
+                                        key={sug.id}
+                                        type="button"
+                                        onClick={() => {
+                                            const fullProd = products.find((p) => p.id === sug.id);
+                                            if (fullProd) addToCart(fullProd);
+                                        }}
+                                        style={{
+                                            display: 'inline-flex',
+                                            alignItems: 'center',
+                                            gap: 4,
+                                            padding: '4px 8px',
+                                            borderRadius: 999,
+                                            border: '1px solid #e2e8f0',
+                                            background: '#ffffff',
+                                            fontSize: 11.5,
+                                            fontWeight: 600,
+                                            color: '#0f172a',
+                                            cursor: 'pointer',
+                                        }}
+                                        title={sug.reason}
+                                    >
+                                        <span>+ {sug.name}</span>
+                                        <span style={{ color: '#059669' }}>Rp {Number(sug.price).toLocaleString('id-ID')}</span>
+                                    </button>
+                                ))}
+                            </div>
                         </div>
                     )}
                 </VStack>
@@ -1779,11 +1868,12 @@ export const Transactions = () => {
 
                     <VStack gap={1.5}>
                         <Text size="sm" weight="medium">Metode Pembayaran</Text>
-                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8 }}>
+                        <div style={{ display: 'grid', gridTemplateColumns: isNarrow ? 'repeat(2, 1fr)' : 'repeat(4, 1fr)', gap: 8 }}>
                             {[
                                 { id: 'CASH', label: 'Tunai', icon: Banknote },
                                 { id: 'QRIS', label: 'QRIS', icon: QrCode },
                                 { id: 'TRANSFER', label: 'Transfer', icon: ArrowRightLeft },
+                                { id: 'KASBON', label: 'Kasbon', icon: Clock },
                             ].map((m) => {
                                 const Icon = m.icon;
                                 const isSel = paymentMethod === m.id;
@@ -1791,7 +1881,7 @@ export const Transactions = () => {
                                     <button
                                         key={m.id}
                                         type="button"
-                                        onClick={() => setPaymentMethod(m.id as 'CASH' | 'QRIS' | 'TRANSFER')}
+                                        onClick={() => setPaymentMethod(m.id as 'CASH' | 'QRIS' | 'TRANSFER' | 'KASBON')}
                                         className={`pos-pay-tab-btn ${isSel ? 'pos-pay-tab-btn-active' : ''}`}
                                     >
                                         <Icon size={14} />
@@ -2218,6 +2308,65 @@ export const Transactions = () => {
                             <TextInput
                                 label="Nomor Referensi / Catatan Transfer (Opsional)"
                                 placeholder="Contoh: Transfer BCA a.n. Budi / Ref: 98124"
+                                value={paymentRef}
+                                onChange={(v) => setPaymentRef(v)}
+                            />
+                        </VStack>
+                    )}
+
+                    {/* 4. KASBON / PIUTANG PELANGGAN */}
+                    {paymentMethod === 'KASBON' && (
+                        <VStack gap={3}>
+                            <Selector
+                                label="Pilih Pelanggan Kasbon *"
+                                value={selectedCustomerId}
+                                onChange={(v) => setSelectedCustomerId(v)}
+                                options={[
+                                    { value: '', label: '-- Pilih Pelanggan --' },
+                                    ...customers.map((c) => ({
+                                        value: String(c.id),
+                                        label: c.name,
+                                    })),
+                                ]}
+                                hasSearch
+                                width="100%"
+                            />
+                            <div
+                                style={{
+                                    padding: '10px 12px',
+                                    borderRadius: 10,
+                                    backgroundColor: selectedCustomerId ? '#fffbeb' : '#fef2f2',
+                                    border: `1px solid ${selectedCustomerId ? '#fde68a' : '#fecaca'}`,
+                                    fontSize: 12.5,
+                                    color: selectedCustomerId ? '#92400e' : '#991b1b',
+                                    lineHeight: 1.45,
+                                }}
+                            >
+                                {selectedCustomerId ? (
+                                    <>
+                                        <strong>Kasbon atas nama:</strong>{' '}
+                                        {customers.find((c) => String(c.id) === String(selectedCustomerId))?.name || 'Pelanggan'}
+                                        <br />
+                                        Tagihan <strong>Rp {grandTotal.toLocaleString('id-ID')}</strong> dicatat otomatis ke menu <strong>Kasbon & Piutang</strong>.
+                                    </>
+                                ) : (
+                                    <>
+                                        Pilih nama pelanggan di atas untuk mencatat transaksi Kasbon / Tempo.
+                                    </>
+                                )}
+                            </div>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, width: '100%' }}>
+                                <label style={{ fontSize: 13, fontWeight: 500, color: '#18181b' }}>Tanggal Jatuh Tempo</label>
+                                <input
+                                    type="date"
+                                    value={kasbonDueDate}
+                                    onChange={(e) => setKasbonDueDate(e.target.value)}
+                                    style={{ height: 38, padding: '0 12px', borderRadius: 8, border: '1px solid #d4d4d8', fontSize: 13.5, width: '100%', boxSizing: 'border-box' }}
+                                />
+                            </div>
+                            <TextInput
+                                label="Catatan Kasbon (Opsional)"
+                                placeholder="Contoh: Bayar gajian tanggal 1"
                                 value={paymentRef}
                                 onChange={(v) => setPaymentRef(v)}
                             />

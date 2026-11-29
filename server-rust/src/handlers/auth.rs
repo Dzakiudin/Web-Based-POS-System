@@ -54,7 +54,10 @@ pub async fn register(
         ));
     }
 
-    let hashed = bcrypt::hash(&payload.password, 10)?;
+    let pw_for_hash = payload.password.clone();
+    let hashed = tokio::task::spawn_blocking(move || bcrypt::hash(pw_for_hash, 10))
+        .await
+        .map_err(|_| AppError::Internal("Password hashing task failed".to_string()))??;
 
     // Find role id (never default to OWNER/id=1 silently)
     let role_row = sqlx::query!("SELECT id FROM roles WHERE UPPER(name) = $1", requested_role)
@@ -107,13 +110,18 @@ pub async fn login(
     State(state): State<SharedState>,
     Json(payload): Json<LoginRequest>,
 ) -> Result<Json<Value>, AppError> {
-    let username_key = payload.username.trim().to_lowercase();
+    let username_trimmed = payload.username.trim().to_string();
+    let username_key = username_trimmed.to_lowercase();
+    let now_utc = chrono::Utc::now();
 
-    // 1. Rate limiter: check failed login attempts
+    // 1. Rate limiter: prune stale entries (prevents unbounded memory growth) & check failed attempts
     {
         let mut attempts = state.failed_logins.lock().await;
+        if attempts.len() >= 1000 {
+            attempts.retain(|_, (_, ts)| now_utc.signed_duration_since(*ts).num_minutes() < 15);
+        }
         if let Some((count, last_time)) = attempts.get(&username_key) {
-            let elapsed = chrono::Utc::now().signed_duration_since(*last_time);
+            let elapsed = now_utc.signed_duration_since(*last_time);
             if *count >= 5 && elapsed.num_minutes() < 15 {
                 let remaining = 15 - elapsed.num_minutes();
                 return Err(AppError::Forbidden(format!(
@@ -138,22 +146,24 @@ pub async fn login(
         LEFT JOIN roles r ON u."roleId" = r.id
         LEFT JOIN role_permissions rp ON r.id = rp."roleId"
         LEFT JOIN permissions p ON rp."permissionId" = p.id
-        WHERE u.username = $1
+        WHERE LOWER(u.username) = LOWER($1)
         GROUP BY u.id, r.name
         "#,
     )
-    .bind(&payload.username)
+    .bind(&username_trimmed)
     .fetch_optional(&state.db)
     .await?;
 
     let row = match user_opt {
         Some(r) => r,
         None => {
-            // Record failed attempt
+            // Record failed attempt with hard memory cap (10,000 keys max)
             let mut attempts = state.failed_logins.lock().await;
-            let entry = attempts.entry(username_key).or_insert((0, chrono::Utc::now()));
-            entry.0 += 1;
-            entry.1 = chrono::Utc::now();
+            if attempts.len() < 10_000 || attempts.contains_key(&username_key) {
+                let entry = attempts.entry(username_key).or_insert((0, chrono::Utc::now()));
+                entry.0 += 1;
+                entry.1 = chrono::Utc::now();
+            }
             return Err(AppError::Unauthorized("Username atau password salah".to_string()));
         }
     };
@@ -166,13 +176,18 @@ pub async fn login(
     }
 
     let password_hash: String = row.get("password");
-    let valid = bcrypt::verify(&payload.password, &password_hash)?;
+    let pw_plain = payload.password.clone();
+    let valid = tokio::task::spawn_blocking(move || bcrypt::verify(pw_plain, &password_hash))
+        .await
+        .map_err(|_| AppError::Internal("Password verification task failed".to_string()))??;
     if !valid {
         // Record failed attempt
         let mut attempts = state.failed_logins.lock().await;
-        let entry = attempts.entry(username_key).or_insert((0, chrono::Utc::now()));
-        entry.0 += 1;
-        entry.1 = chrono::Utc::now();
+        if attempts.len() < 10_000 || attempts.contains_key(&username_key) {
+            let entry = attempts.entry(username_key).or_insert((0, chrono::Utc::now()));
+            entry.0 += 1;
+            entry.1 = chrono::Utc::now();
+        }
         return Err(AppError::Unauthorized("Username atau password salah".to_string()));
     }
 

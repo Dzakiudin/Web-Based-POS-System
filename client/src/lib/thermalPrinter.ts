@@ -1,4 +1,5 @@
 import { getCachedStoreSettings, type StoreSettings } from './storeSettings';
+import { getBluetoothPrinterConfig, isAndroidNative, printReceiptViaBluetooth } from './bluetoothPrinter';
 
 const escapeHtml = (input: unknown): string => {
     const str = String(input ?? '');
@@ -35,6 +36,24 @@ export const getReceiptDiscountLabel = (pricingMode?: string | null): string => 
  * 3. Seluruh teks dinamis dilindungi escapeHtml() terhadap XSS/markup rusak.
  */
 export const printThermalReceipt = (sale: any, customSettings?: StoreSettings) => {
+    if (!sale) return;
+
+    // On Android APK: if Bluetooth thermal printer is enabled & paired, print directly via ESC/POS
+    if (isAndroidNative()) {
+        const btCfg = getBluetoothPrinterConfig();
+        if (btCfg.enabled && btCfg.deviceAddress) {
+            printReceiptViaBluetooth(sale, customSettings).catch((err) => {
+                console.warn('Bluetooth print failed, falling back to web print:', err);
+                printThermalReceiptHtml(sale, customSettings);
+            });
+            return;
+        }
+    }
+
+    printThermalReceiptHtml(sale, customSettings);
+};
+
+export const printThermalReceiptHtml = (sale: any, customSettings?: StoreSettings) => {
     if (!sale) return;
 
     const store = customSettings || getCachedStoreSettings();

@@ -35,7 +35,24 @@ impl IntoResponse for AppError {
 impl From<sqlx::Error> for AppError {
     fn from(err: sqlx::Error) -> Self {
         tracing::error!("Database error: {:?}", err);
-        AppError::Internal(format!("Database error: {}", err))
+        match &err {
+            sqlx::Error::RowNotFound => AppError::NotFound("Data tidak ditemukan".to_string()),
+            sqlx::Error::Database(db_err) => {
+                match db_err.code().as_deref() {
+                    Some("23505") => AppError::BadRequest(
+                        "Data duplikat: nilai unik sudah digunakan".to_string(),
+                    ),
+                    Some("23503") => AppError::BadRequest(
+                        "Data tidak dapat diproses karena masih terkait dengan data lain".to_string(),
+                    ),
+                    Some("22P02") | Some("23514") => AppError::BadRequest(
+                        "Format atau nilai data tidak valid".to_string(),
+                    ),
+                    _ => AppError::Internal("Terjadi kesalahan internal pada database".to_string()),
+                }
+            }
+            _ => AppError::Internal("Terjadi kesalahan internal pada database".to_string()),
+        }
     }
 }
 

@@ -26,16 +26,34 @@ pub async fn get_sessions(
         r#"
         SELECT cs.id, cs."userId", cs."openingBalance", cs."closingBalance", cs."expectedBalance",
                cs.difference, cs.status, cs.notes, cs."openedAt", cs."closedAt",
-               u.name as user_name
+               u.name as user_name,
+               COALESCE(sales_agg.cash_sales, 0) as live_cash_sales,
+               COALESCE(mv_agg.cash_in, 0) as live_cash_in,
+               COALESCE(mv_agg.cash_out, 0) as live_cash_out
         FROM cash_sessions cs
         LEFT JOIN users u ON cs."userId" = u.id
+        LEFT JOIN (
+            SELECT s."cashSessionId" as session_id, SUM(p.amount - p.change) as cash_sales
+            FROM payments p
+            JOIN sales s ON p."saleId" = s.id
+            WHERE s.status = 'COMPLETED' AND p.method = 'CASH' AND s."cashSessionId" IS NOT NULL
+            GROUP BY s."cashSessionId"
+        ) sales_agg ON sales_agg.session_id = cs.id AND cs.status = 'OPEN'
+        LEFT JOIN (
+            SELECT "sessionId" as session_id,
+                   SUM(CASE WHEN type = 'CASH_IN' THEN amount ELSE 0 END) as cash_in,
+                   SUM(CASE WHEN type = 'CASH_OUT' THEN amount ELSE 0 END) as cash_out
+            FROM cash_movements
+            GROUP BY "sessionId"
+        ) mv_agg ON mv_agg.session_id = cs.id AND cs.status = 'OPEN'
         ORDER BY cs."openedAt" DESC
+        LIMIT 100
         "#,
     )
     .fetch_all(&state.db)
     .await?;
 
-    let mut sessions = Vec::new();
+    let mut sessions = Vec::with_capacity(rows.len());
     for row in rows {
         let id: i32 = row.get("id");
         let user_id: i32 = row.get("userId");
@@ -49,45 +67,10 @@ pub async fn get_sessions(
         let closed_at: Option<chrono::NaiveDateTime> = row.get("closedAt");
         let user_name: Option<String> = row.get("user_name");
 
-        // If the session is currently OPEN, calculate the live expected balance
         if status == "OPEN" {
-            let cash_sales = sqlx::query_scalar::<_, Option<Decimal>>(
-                r#"
-                SELECT SUM(p.amount - p.change)
-                FROM payments p
-                JOIN sales s ON p."saleId" = s.id
-                WHERE s."cashSessionId" = $1 AND s.status = 'COMPLETED' AND p.method = 'CASH'
-                "#,
-            )
-            .bind(id)
-            .fetch_one(&state.db)
-            .await?
-            .unwrap_or(Decimal::ZERO);
-
-            let cash_in = sqlx::query_scalar::<_, Option<Decimal>>(
-                r#"
-                SELECT SUM(amount)
-                FROM cash_movements
-                WHERE "sessionId" = $1 AND type = 'CASH_IN'
-                "#,
-            )
-            .bind(id)
-            .fetch_one(&state.db)
-            .await?
-            .unwrap_or(Decimal::ZERO);
-
-            let cash_out = sqlx::query_scalar::<_, Option<Decimal>>(
-                r#"
-                SELECT SUM(amount)
-                FROM cash_movements
-                WHERE "sessionId" = $1 AND type = 'CASH_OUT'
-                "#,
-            )
-            .bind(id)
-            .fetch_one(&state.db)
-            .await?
-            .unwrap_or(Decimal::ZERO);
-
+            let cash_sales: Decimal = row.get("live_cash_sales");
+            let cash_in: Decimal = row.get("live_cash_in");
+            let cash_out: Decimal = row.get("live_cash_out");
             expected_balance = Some(opening_balance + cash_sales + cash_in - cash_out);
         }
 
@@ -386,6 +369,13 @@ pub async fn close_session(
     )
     .execute(&state.db)
     .await;
+
+    // Trigger non-blocking Telegram shift summary & anomaly alert if configured
+    crate::handlers::ai::spawn_shift_close_telegram_alert(
+        state.db.clone(),
+        state.http_client.clone(),
+        id,
+    );
 
     Ok(Json(updated))
 }

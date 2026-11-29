@@ -114,14 +114,38 @@ pub async fn get_user(
     }))
 }
 
+fn is_privileged_role(role_name: &str) -> bool {
+    matches!(role_name.trim().to_uppercase().as_str(), "OWNER" | "ADMIN")
+}
+
+async fn hash_secret_blocking(plain: String) -> Result<String, AppError> {
+    tokio::task::spawn_blocking(move || bcrypt::hash(plain, 10))
+        .await
+        .map_err(|_| AppError::Internal("Password hashing task failed".to_string()))?
+        .map_err(AppError::from)
+}
+
 pub async fn create_user(
     State(state): State<SharedState>,
     auth: AuthUser,
     Json(payload): Json<CreateUserRequest>,
 ) -> Result<Json<Value>, AppError> {
-    auth.require_permission(&["user.manage", "user.create_cashier"])?;
+    auth.require_permission(&["role.manage", "user.manage", "user.create_cashier"])?;
 
-    let existing = sqlx::query!("SELECT id FROM users WHERE username = $1", payload.username)
+    let name = payload.name.trim().to_string();
+    let username = payload.username.trim().to_string();
+    if name.is_empty() || username.is_empty() {
+        return Err(AppError::BadRequest(
+            "Nama dan username wajib diisi".to_string(),
+        ));
+    }
+    if payload.password.len() < 6 {
+        return Err(AppError::BadRequest(
+            "Password minimal 6 karakter".to_string(),
+        ));
+    }
+
+    let existing = sqlx::query!("SELECT id FROM users WHERE username = $1", username)
         .fetch_optional(&state.db)
         .await?;
 
@@ -129,8 +153,35 @@ pub async fn create_user(
         return Err(AppError::BadRequest("Username already exists".to_string()));
     }
 
-    let hashed = bcrypt::hash(&payload.password, 10)?;
-    let role_id = payload.role_id.unwrap_or(1);
+    // Resolve target role safely: NEVER silently default to role_id=1 (OWNER)
+    let (role_id, target_role_name): (i32, String) = if let Some(req_role_id) = payload.role_id {
+        let row = sqlx::query("SELECT id, name FROM roles WHERE id = $1")
+            .bind(req_role_id)
+            .fetch_optional(&state.db)
+            .await?
+            .ok_or_else(|| AppError::BadRequest("Role tidak ditemukan".to_string()))?;
+        (row.get("id"), row.get("name"))
+    } else {
+        let row = sqlx::query(
+            "SELECT id, name FROM roles WHERE UPPER(name) IN ('CASHIER', 'KASIR') ORDER BY id ASC LIMIT 1",
+        )
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| AppError::BadRequest("Role CASHIER default tidak ditemukan".to_string()))?;
+        (row.get("id"), row.get("name"))
+    };
+
+    if is_privileged_role(&target_role_name) && !auth.has_permission(&["role.manage"]) {
+        return Err(AppError::Forbidden(
+            "Anda tidak memiliki izin untuk membuat akun OWNER atau ADMIN".to_string(),
+        ));
+    }
+
+    let hashed = hash_secret_blocking(payload.password).await?;
+    let hashed_pin = match payload.pin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pin_plain) => Some(hash_secret_blocking(pin_plain.to_string()).await?),
+        None => None,
+    };
 
     let user = sqlx::query!(
         r#"
@@ -138,16 +189,28 @@ pub async fn create_user(
         VALUES ($1, $2, $3, $4, $5, $6, $7, true, NOW())
         RETURNING id, name, username
         "#,
-        payload.name,
-        payload.username,
+        name,
+        username,
         hashed,
         payload.email,
         payload.phone,
-        payload.pin,
+        hashed_pin,
         role_id
     )
     .fetch_one(&state.db)
     .await?;
+
+    if let Err(e) = sqlx::query(
+        r#"INSERT INTO audit_logs ("userId", action, entity, "entityId", details) VALUES ($1, 'CREATE', 'User', $2, $3)"#,
+    )
+    .bind(auth.id)
+    .bind(user.id)
+    .bind(json!({ "name": user.name, "username": user.username, "role": target_role_name }).to_string())
+    .execute(&state.db)
+    .await
+    {
+        tracing::warn!("Failed to write audit log for create_user: {:?}", e);
+    }
 
     Ok(Json(json!({
         "id": user.id,
@@ -163,7 +226,61 @@ pub async fn update_user(
     Path(id): Path<i32>,
     Json(payload): Json<UpdateUserRequest>,
 ) -> Result<Json<Value>, AppError> {
-    auth.require_permission(&["user.manage", "user.create_cashier"])?;
+    auth.require_permission(&["role.manage", "user.manage", "user.create_cashier"])?;
+
+    let target_row = sqlx::query(
+        r#"
+        SELECT u.id, COALESCE(r.name, 'CASHIER') as role_name
+        FROM users u
+        LEFT JOIN roles r ON u."roleId" = r.id
+        WHERE u.id = $1
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
+
+    let current_target_role: String = target_row.get("role_name");
+    let can_manage_roles = auth.has_permission(&["role.manage"]);
+
+    // Prevent modifying privileged accounts without role.manage
+    if is_privileged_role(&current_target_role) && !can_manage_roles {
+        return Err(AppError::Forbidden(
+            "Anda tidak memiliki izin untuk mengubah akun OWNER atau ADMIN".to_string(),
+        ));
+    }
+
+    // Prevent self-role-escalation or non-admin role assignment to OWNER/ADMIN
+    if let Some(new_role_id) = payload.role_id {
+        if id == auth.id && !can_manage_roles {
+            return Err(AppError::Forbidden(
+                "Anda tidak dapat mengubah role akun sendiri".to_string(),
+            ));
+        }
+        let new_role_name: String = sqlx::query_scalar("SELECT name FROM roles WHERE id = $1")
+            .bind(new_role_id)
+            .fetch_optional(&state.db)
+            .await?
+            .ok_or_else(|| AppError::BadRequest("Role target tidak ditemukan".to_string()))?;
+
+        if is_privileged_role(&new_role_name) && !can_manage_roles {
+            return Err(AppError::Forbidden(
+                "Anda tidak memiliki izin untuk menetapkan role OWNER atau ADMIN".to_string(),
+            ));
+        }
+    }
+
+    if payload.is_active == Some(false) && id == auth.id {
+        return Err(AppError::BadRequest(
+            "Anda tidak dapat menonaktifkan akun Anda sendiri".to_string(),
+        ));
+    }
+
+    let hashed_pin = match payload.pin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pin_plain) => Some(hash_secret_blocking(pin_plain.to_string()).await?),
+        None => None,
+    };
 
     let row = sqlx::query!(
         r#"
@@ -181,7 +298,7 @@ pub async fn update_user(
         payload.name,
         payload.email,
         payload.phone,
-        payload.pin,
+        hashed_pin,
         payload.role_id,
         payload.is_active,
         id
@@ -189,6 +306,18 @@ pub async fn update_user(
     .fetch_optional(&state.db)
     .await?
     .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
+
+    if let Err(e) = sqlx::query(
+        r#"INSERT INTO audit_logs ("userId", action, entity, "entityId", details) VALUES ($1, 'UPDATE', 'User', $2, $3)"#,
+    )
+    .bind(auth.id)
+    .bind(row.id)
+    .bind(json!({ "name": row.name, "roleId": payload.role_id, "isActive": payload.is_active }).to_string())
+    .execute(&state.db)
+    .await
+    {
+        tracing::warn!("Failed to write audit log for update_user: {:?}", e);
+    }
 
     Ok(Json(json!({
         "id": row.id,
@@ -203,6 +332,34 @@ pub async fn delete_user(
     Path(id): Path<i32>,
 ) -> Result<Json<Value>, AppError> {
     auth.require_permission(&["role.manage"])?;
+
+    if id == auth.id {
+        return Err(AppError::BadRequest(
+            "Anda tidak dapat menonaktifkan akun Anda sendiri".to_string(),
+        ));
+    }
+
+    // Prevent deactivating the last active OWNER
+    let target_role: Option<String> = sqlx::query_scalar(
+        r#"SELECT r.name FROM users u LEFT JOIN roles r ON u."roleId" = r.id WHERE u.id = $1"#,
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await?
+    .flatten();
+
+    if target_role.as_deref().map(|r| r.eq_ignore_ascii_case("OWNER")).unwrap_or(false) {
+        let active_owners: i64 = sqlx::query_scalar(
+            r#"SELECT COUNT(*) FROM users u JOIN roles r ON u."roleId" = r.id WHERE UPPER(r.name) = 'OWNER' AND u."isActive" = true"#,
+        )
+        .fetch_one(&state.db)
+        .await?;
+        if active_owners <= 1 {
+            return Err(AppError::BadRequest(
+                "Tidak dapat menonaktifkan satu-satunya akun OWNER aktif".to_string(),
+            ));
+        }
+    }
 
     let rows_affected = sqlx::query!(
         r#"
@@ -220,6 +377,18 @@ pub async fn delete_user(
         return Err(AppError::NotFound("User not found".to_string()));
     }
 
+    if let Err(e) = sqlx::query(
+        r#"INSERT INTO audit_logs ("userId", action, entity, "entityId", details) VALUES ($1, 'DELETE', 'User', $2, $3)"#,
+    )
+    .bind(auth.id)
+    .bind(id)
+    .bind(json!({ "status": "DEACTIVATED" }).to_string())
+    .execute(&state.db)
+    .await
+    {
+        tracing::warn!("Failed to write audit log for delete_user: {:?}", e);
+    }
+
     Ok(Json(json!({ "message": "User deactivated successfully" })))
 }
 
@@ -229,11 +398,31 @@ pub async fn reset_password(
     Path(id): Path<i32>,
     Json(payload): Json<ResetPasswordRequest>,
 ) -> Result<Json<Value>, AppError> {
-    auth.require_permission(&["user.manage", "user.reset_pin"])?;
+    auth.require_permission(&["role.manage", "user.manage", "user.reset_pin"])?;
 
-    let hashed = bcrypt::hash(&payload.new_password, 10)?;
+    if payload.new_password.len() < 6 {
+        return Err(AppError::BadRequest(
+            "Password baru minimal 6 karakter".to_string(),
+        ));
+    }
 
-    sqlx::query!(
+    let target_role: String = sqlx::query_scalar(
+        r#"SELECT COALESCE(r.name, 'CASHIER') FROM users u LEFT JOIN roles r ON u."roleId" = r.id WHERE u.id = $1"#,
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
+
+    if is_privileged_role(&target_role) && !auth.has_permission(&["role.manage"]) {
+        return Err(AppError::Forbidden(
+            "Anda tidak memiliki izin untuk mereset password akun OWNER atau ADMIN".to_string(),
+        ));
+    }
+
+    let hashed = hash_secret_blocking(payload.new_password).await?;
+
+    let rows_affected = sqlx::query!(
         r#"
         UPDATE users
         SET password = $1, "updatedAt" = NOW()
@@ -243,7 +432,39 @@ pub async fn reset_password(
         id
     )
     .execute(&state.db)
-    .await?;
+    .await?
+    .rows_affected();
+
+    if rows_affected == 0 {
+        return Err(AppError::NotFound("User not found".to_string()));
+    }
+
+    if let Err(e) = sqlx::query(
+        r#"INSERT INTO audit_logs ("userId", action, entity, "entityId", details) VALUES ($1, 'RESET_PASSWORD', 'User', $2, $3)"#,
+    )
+    .bind(auth.id)
+    .bind(id)
+    .bind(json!({ "targetRole": target_role }).to_string())
+    .execute(&state.db)
+    .await
+    {
+        tracing::warn!("Failed to write audit log for reset_password: {:?}", e);
+    }
 
     Ok(Json(json!({ "message": "Password reset successfully" })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn privileged_role_detection_is_case_insensitive() {
+        assert!(is_privileged_role("OWNER"));
+        assert!(is_privileged_role("owner"));
+        assert!(is_privileged_role(" Admin "));
+        assert!(!is_privileged_role("CASHIER"));
+        assert!(!is_privileged_role("KASIR"));
+        assert!(!is_privileged_role("MANAGER"));
+    }
 }

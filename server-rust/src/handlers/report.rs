@@ -34,11 +34,13 @@ pub struct TopQuery {
 
 pub async fn get_dashboard_stats(
     State(state): State<SharedState>,
-    _auth: AuthUser,
+    auth: AuthUser,
 ) -> Result<Json<Value>, AppError> {
+    auth.require_permission(&["report.view", "transaction.create"])?;
+
     let today = chrono::Local::now().date_naive();
     let start_of_day = today.and_hms_opt(0, 0, 0).unwrap();
-    let end_of_day = today.and_hms_opt(23, 59, 59).unwrap();
+    let next_day = (today + chrono::Duration::days(1)).and_hms_opt(0, 0, 0).unwrap();
 
     // 1. Today sales aggregate
     let today_sales = sqlx::query!(
@@ -46,10 +48,10 @@ pub async fn get_dashboard_stats(
         SELECT COALESCE(SUM("finalPrice"), 0) as "sum_final_price!",
                COUNT(id) as "count_id!"
         FROM sales
-        WHERE date >= $1 AND date <= $2 AND status = 'COMPLETED'
+        WHERE date >= $1 AND date < $2 AND status = 'COMPLETED'
         "#,
         start_of_day,
-        end_of_day
+        next_day
     )
     .fetch_one(&state.db)
     .await?;
@@ -62,12 +64,11 @@ pub async fn get_dashboard_stats(
     .await?
     .unwrap_or(0);
 
-    let total_customers: i64 = sqlx::query_scalar!(
-        r#"SELECT COUNT(*) FROM customers"#
+    let total_customers: i64 = sqlx::query_scalar(
+        r#"SELECT COUNT(*) FROM customers WHERE COALESCE("isActive", true) = true"#
     )
     .fetch_one(&state.db)
-    .await?
-    .unwrap_or(0);
+    .await?;
 
     let low_stock_count: i64 = sqlx::query_scalar!(
         r#"SELECT COUNT(*) FROM products WHERE "isActive" = true AND stock <= "minStock""#
@@ -118,9 +119,11 @@ pub async fn get_dashboard_stats(
 
 pub async fn get_daily_sales(
     State(state): State<SharedState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Query(query): Query<DailyQuery>,
 ) -> Result<Json<Value>, AppError> {
+    auth.require_permission(&["report.view", "transaction.create"])?;
+
     let target_date = match query.date {
         Some(d) => chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d")
             .unwrap_or_else(|_| chrono::Local::now().date_naive()),
@@ -128,7 +131,7 @@ pub async fn get_daily_sales(
     };
 
     let start_of_day = target_date.and_hms_opt(0, 0, 0).unwrap();
-    let end_of_day = target_date.and_hms_opt(23, 59, 59).unwrap();
+    let next_day = (target_date + chrono::Duration::days(1)).and_hms_opt(0, 0, 0).unwrap();
 
     let sales_rows = sqlx::query(
         r#"
@@ -138,12 +141,12 @@ pub async fn get_daily_sales(
         FROM sales s
         LEFT JOIN customers c ON s."customerId" = c.id
         LEFT JOIN users u ON s."userId" = u.id
-        WHERE s.date >= $1 AND s.date <= $2 AND s.status = 'COMPLETED'
+        WHERE s.date >= $1 AND s.date < $2 AND s.status = 'COMPLETED'
         ORDER BY s.date DESC
         "#
     )
     .bind(start_of_day)
-    .bind(end_of_day)
+    .bind(next_day)
     .fetch_all(&state.db)
     .await?;
 
@@ -179,12 +182,12 @@ pub async fn get_daily_sales(
         SELECT p.method::text, SUM(p.amount - p.change) as total
         FROM payments p
         JOIN sales s ON p."saleId" = s.id
-        WHERE s.date >= $1 AND s.date <= $2 AND s.status = 'COMPLETED'
+        WHERE s.date >= $1 AND s.date < $2 AND s.status = 'COMPLETED'
         GROUP BY p.method
         "#
     )
     .bind(start_of_day)
-    .bind(end_of_day)
+    .bind(next_day)
     .fetch_all(&state.db)
     .await?;
 
@@ -212,40 +215,46 @@ pub async fn get_sales_report(
 ) -> Result<Json<Value>, AppError> {
     auth.require_permission(&["report.view"])?;
 
-    let (start, end) = match (query.start_date, query.end_date) {
+    let (start_date, end_date) = match (query.start_date, query.end_date) {
         (Some(s), Some(e)) => {
             let s_date = chrono::NaiveDate::parse_from_str(&s, "%Y-%m-%d")
                 .unwrap_or_else(|_| chrono::Local::now().date_naive());
             let e_date = chrono::NaiveDate::parse_from_str(&e, "%Y-%m-%d")
                 .unwrap_or_else(|_| chrono::Local::now().date_naive());
-            (s_date.and_hms_opt(0, 0, 0).unwrap(), e_date.and_hms_opt(23, 59, 59).unwrap())
+            (s_date, e_date)
         }
         _ => {
             let now = chrono::Local::now().date_naive();
             let first_day = chrono::NaiveDate::from_ymd_opt(now.year(), now.month(), 1).unwrap();
-            (first_day.and_hms_opt(0, 0, 0).unwrap(), now.and_hms_opt(23, 59, 59).unwrap())
+            (first_day, now)
         }
     };
+    let start = start_date.and_hms_opt(0, 0, 0).unwrap();
+    let end_exclusive = (end_date + chrono::Duration::days(1)).and_hms_opt(0, 0, 0).unwrap();
 
-    let summary = sqlx::query!(
+    let summary_row = sqlx::query(
         r#"
-        SELECT COALESCE(SUM(s."finalPrice"), 0) as "total_revenue!",
-               COUNT(s.id) as "total_sales!",
-               COALESCE(SUM(s."finalPrice" - COALESCE(cost_sub.total_cost, 0)), 0) as "gross_profit!"
+        SELECT COALESCE(SUM(s."finalPrice"), 0) as total_revenue,
+               COUNT(s.id) as total_sales,
+               COALESCE(SUM(s."finalPrice" - COALESCE(cost_sub.total_cost, 0)), 0) as gross_profit
         FROM sales s
         LEFT JOIN (
-            SELECT sd."saleId", SUM(COALESCE(p."costPrice", 0) * sd.quantity) as total_cost
+            SELECT sd."saleId", SUM(COALESCE(sd."costPrice", p."costPrice", 0) * sd.quantity) as total_cost
             FROM sale_details sd
             JOIN products p ON sd."productId" = p.id
             GROUP BY sd."saleId"
         ) cost_sub ON s.id = cost_sub."saleId"
-        WHERE s.date >= $1 AND s.date <= $2 AND s.status = 'COMPLETED'
+        WHERE s.date >= $1 AND s.date < $2 AND s.status = 'COMPLETED'
         "#,
-        start,
-        end
     )
+    .bind(start)
+    .bind(end_exclusive)
     .fetch_one(&state.db)
     .await?;
+
+    let summary_total_revenue: Decimal = summary_row.get("total_revenue");
+    let summary_total_sales: i64 = summary_row.get("total_sales");
+    let summary_gross_profit: Decimal = summary_row.get("gross_profit");
 
     // Chart daily grouping
     let chart_rows = sqlx::query(
@@ -256,18 +265,18 @@ pub async fn get_sales_report(
                COALESCE(SUM(s."finalPrice" - COALESCE(cost_sub.total_cost, 0)), 0) as profit
         FROM sales s
         LEFT JOIN (
-            SELECT sd."saleId", SUM(COALESCE(p."costPrice", 0) * sd.quantity) as total_cost
+            SELECT sd."saleId", SUM(COALESCE(sd."costPrice", p."costPrice", 0) * sd.quantity) as total_cost
             FROM sale_details sd
             JOIN products p ON sd."productId" = p.id
             GROUP BY sd."saleId"
         ) cost_sub ON s.id = cost_sub."saleId"
-        WHERE s.date >= $1 AND s.date <= $2 AND s.status = 'COMPLETED'
+        WHERE s.date >= $1 AND s.date < $2 AND s.status = 'COMPLETED'
         GROUP BY TO_CHAR(s.date, 'YYYY-MM-DD')
         ORDER BY day ASC
         "#
     )
     .bind(start)
-    .bind(end)
+    .bind(end_exclusive)
     .fetch_all(&state.db)
     .await?;
 
@@ -285,14 +294,27 @@ pub async fn get_sales_report(
         }));
     }
 
-    let tot_rev: f64 = summary.total_revenue.to_string().parse().unwrap_or(0.0);
-    let gross_prof: f64 = summary.gross_profit.to_string().parse().unwrap_or(0.0);
+    let tot_rev: f64 = summary_total_revenue.to_string().parse().unwrap_or(0.0);
+    let gross_prof: f64 = summary_gross_profit.to_string().parse().unwrap_or(0.0);
+
+    let total_opex: Decimal = sqlx::query_scalar(
+        r#"SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE "expenseDate" >= $1 AND "expenseDate" <= $2"#,
+    )
+    .bind(start_date)
+    .bind(end_date)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(Decimal::ZERO);
+    let opex_f64: f64 = total_opex.to_string().parse().unwrap_or(0.0);
+    let net_prof = gross_prof - opex_f64;
 
     Ok(Json(json!({
         "summary": {
             "totalRevenue": tot_rev,
-            "totalSales": summary.total_sales,
-            "grossProfit": gross_prof
+            "totalSales": summary_total_sales,
+            "grossProfit": gross_prof,
+            "totalExpenses": opex_f64,
+            "netProfit": net_prof
         },
         "chartData": chart_data
     })))
@@ -300,11 +322,13 @@ pub async fn get_sales_report(
 
 pub async fn get_top_products(
     State(state): State<SharedState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Query(query): Query<TopQuery>,
 ) -> Result<Json<Value>, AppError> {
-    let limit = query.limit.unwrap_or(10);
-    let days = query.days.unwrap_or(30);
+    auth.require_permission(&["report.view", "transaction.create"])?;
+
+    let limit = query.limit.unwrap_or(10).clamp(1, 100);
+    let days = query.days.unwrap_or(30).clamp(1, 3650);
     let since = chrono::Local::now().naive_local() - chrono::Duration::days(days);
 
     let rows = sqlx::query(

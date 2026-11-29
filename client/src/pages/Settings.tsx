@@ -13,6 +13,10 @@ import {
     Pencil,
     Check,
     X,
+    Sparkles,
+    Bluetooth,
+    Send,
+    RefreshCw,
 } from 'lucide-react';
 import { VStack } from '@astryxdesign/core/VStack';
 import { HStack } from '@astryxdesign/core/HStack';
@@ -43,6 +47,16 @@ import {
     type PaymentAccount,
 } from '../lib/storeSettings';
 import { printThermalReceipt } from '../lib/thermalPrinter';
+import {
+    getBluetoothPrinterConfig,
+    saveBluetoothPrinterConfig,
+    scanPairedBluetoothPrinters,
+    testPrintBluetoothPrinter,
+    isAndroidNative,
+    type BluetoothDeviceInfo,
+    type BluetoothPrinterConfig,
+} from '../lib/bluetoothPrinter';
+import api from '../lib/axios';
 
 const Settings = () => {
     const toast = useToast();
@@ -54,6 +68,57 @@ const Settings = () => {
     const [isSaving, setIsSaving] = useState(false);
     const [isUploadingLogo, setIsUploadingLogo] = useState(false);
     const [isUploadingQris, setIsUploadingQris] = useState(false);
+    const [isTestingTelegram, setIsTestingTelegram] = useState(false);
+
+    // Bluetooth Thermal Printer (Android APK native)
+    const [btCfg, setBtCfg] = useState<BluetoothPrinterConfig>(() => getBluetoothPrinterConfig());
+    const [btDevices, setBtDevices] = useState<BluetoothDeviceInfo[]>([]);
+    const [isScanningBt, setIsScanningBt] = useState(false);
+    const [isTestingBt, setIsTestingBt] = useState(false);
+
+    const handleScanBluetooth = async () => {
+        setIsScanningBt(true);
+        try {
+            const list = await scanPairedBluetoothPrinters();
+            setBtDevices(list);
+            if (list.length === 0) {
+                toast.info('Tidak ada perangkat Bluetooth terpasang. Pair printer terlebih dahulu di Pengaturan Bluetooth HP.');
+            } else {
+                toast.success(`Ditemukan ${list.length} perangkat Bluetooth terpasang`);
+            }
+        } catch (err: any) {
+            toast.error(err?.message || 'Gagal memindai perangkat Bluetooth');
+        } finally {
+            setIsScanningBt(false);
+        }
+    };
+
+    const handleTestBluetoothPrint = async () => {
+        setIsTestingBt(true);
+        try {
+            await testPrintBluetoothPrinter(btCfg.deviceAddress);
+            toast.success('Tes cetak ESC/POS berhasil dikirim ke printer Bluetooth!');
+        } catch (err: any) {
+            toast.error(err?.message || 'Gagal mencetak ke printer Bluetooth');
+        } finally {
+            setIsTestingBt(false);
+        }
+    };
+
+    const handleTestTelegram = async () => {
+        setIsTestingTelegram(true);
+        try {
+            const r = await api.post('/ai/telegram/test', {
+                botToken: form.telegramBotToken || undefined,
+                chatId: form.telegramChatId || undefined,
+            });
+            toast.success(r.data?.message || 'Pesan tes Telegram terkirim!');
+        } catch (err: any) {
+            toast.error(err?.response?.data?.message || 'Gagal mengirim pesan tes Telegram');
+        } finally {
+            setIsTestingTelegram(false);
+        }
+    };
 
     // Add / Edit payment account inline form state
     const [newAccount, setNewAccount] = useState<PaymentAccount>({
@@ -807,12 +872,23 @@ const Settings = () => {
                                     Isi <strong>0</strong> jika harga produk sudah termasuk pajak/nett (baris PPN & Layanan tidak akan ditampilkan di keranjang maupun struk).
                                 </Text>
 
-                                <HStack justify="between" align="center" gap={2} style={{ paddingTop: 4 }}>
+                                <div
+                                    style={{
+                                        display: 'flex',
+                                        flexDirection: isMobile ? 'column' : 'row',
+                                        justifyContent: 'space-between',
+                                        alignItems: isMobile ? 'stretch' : 'center',
+                                        gap: 8,
+                                        paddingTop: 4,
+                                        width: '100%',
+                                    }}
+                                >
                                     <Button
                                         variant="secondary"
-                                        size="sm"
+                                        size={isMobile ? 'md' : 'sm'}
                                         icon={<Printer size={14} />}
                                         label="Test Cetak Struk"
+                                        width={isMobile ? '100%' : undefined}
                                         onClick={handleTestPrint}
                                     />
                                     <Button
@@ -820,9 +896,306 @@ const Settings = () => {
                                         variant="primary"
                                         icon={<Save size={15} />}
                                         label="Simpan Pengaturan"
+                                        width={isMobile ? '100%' : undefined}
                                         isLoading={isSaving}
                                     />
+                                </div>
+                            </VStack>
+                        </Card>
+
+                        {/* 5. PRINTER THERMAL BLUETOOTH (ANDROID APK) */}
+                        <Card padding={4} elevation="none">
+                            <VStack gap={3}>
+                                <HStack justify="between" align="center" gap={2}>
+                                    <HStack gap={2} align="center" style={{ minWidth: 0, flex: 1 }}>
+                                        <div
+                                            style={{
+                                                width: 34,
+                                                height: 34,
+                                                borderRadius: 10,
+                                                backgroundColor: '#eff6ff',
+                                                border: '1px solid #bfdbfe',
+                                                color: '#2563eb',
+                                                display: 'flex',
+                                                alignItems: 'center',
+                                                justifyContent: 'center',
+                                                flexShrink: 0,
+                                            }}
+                                        >
+                                            <Bluetooth size={17} />
+                                        </div>
+                                        <VStack gap={0} style={{ minWidth: 0, flex: 1 }}>
+                                            <Heading level={4} weight="semibold">Printer Thermal Bluetooth (Android)</Heading>
+                                            <Text size="xsm" color="secondary">
+                                                Cetak struk ESC/POS langsung dari HP Android ke printer 58mm / 80mm
+                                            </Text>
+                                        </VStack>
+                                    </HStack>
+                                    <div style={{ flexShrink: 0, whiteSpace: 'nowrap' }}>
+                                        <Badge
+                                            variant={btCfg.enabled && btCfg.deviceAddress ? 'success' : 'neutral'}
+                                            label={isAndroidNative() ? (btCfg.enabled ? 'Aktif' : 'Nonaktif') : 'Khusus APK'}
+                                        />
+                                    </div>
                                 </HStack>
+
+                                <Divider />
+
+                                <Switch
+                                    label="Aktifkan Cetak Langsung Bluetooth ESC/POS"
+                                    value={btCfg.enabled}
+                                    onChange={(checked) => {
+                                        const next = { ...btCfg, enabled: checked };
+                                        setBtCfg(next);
+                                        saveBluetoothPrinterConfig(next);
+                                    }}
+                                />
+
+                                <div
+                                    style={{
+                                        display: 'flex',
+                                        flexDirection: isMobile ? 'column' : 'row',
+                                        gap: 8,
+                                        width: '100%',
+                                    }}
+                                >
+                                    <Button
+                                        type="button"
+                                        variant="secondary"
+                                        size={isMobile ? 'md' : 'sm'}
+                                        icon={<RefreshCw size={14} />}
+                                        label="Pindai Printer Paired"
+                                        width={isMobile ? '100%' : undefined}
+                                        isLoading={isScanningBt}
+                                        onClick={handleScanBluetooth}
+                                    />
+                                    <Button
+                                        type="button"
+                                        variant="secondary"
+                                        size={isMobile ? 'md' : 'sm'}
+                                        icon={<Printer size={14} />}
+                                        label="Tes Cetak Bluetooth"
+                                        width={isMobile ? '100%' : undefined}
+                                        isLoading={isTestingBt}
+                                        isDisabled={!btCfg.deviceAddress}
+                                        onClick={handleTestBluetoothPrint}
+                                    />
+                                </div>
+
+                                {btCfg.deviceAddress && (
+                                    <div style={{ padding: '8px 10px', borderRadius: 8, background: '#f0fdf4', border: '1px solid #bbf7d0', fontSize: 12.5 }}>
+                                        Printer terpilih: <strong>{btCfg.deviceName || 'Printer Bluetooth'}</strong> ({btCfg.deviceAddress})
+                                    </div>
+                                )}
+
+                                {btDevices.length > 0 && (
+                                    <VStack gap={1.5}>
+                                        {btDevices.map((dev) => {
+                                            const selected = btCfg.deviceAddress === dev.address;
+                                            return (
+                                                <div
+                                                    key={dev.address}
+                                                    onClick={() => {
+                                                        const next = {
+                                                            ...btCfg,
+                                                            enabled: true,
+                                                            deviceName: dev.name,
+                                                            deviceAddress: dev.address,
+                                                        };
+                                                        setBtCfg(next);
+                                                        saveBluetoothPrinterConfig(next);
+                                                        toast.success(`Printer ${dev.name} dipilih`);
+                                                    }}
+                                                    style={{
+                                                        padding: '8px 10px',
+                                                        borderRadius: 8,
+                                                        border: selected ? '1.5px solid #18181b' : '1px solid #e4e4e7',
+                                                        background: selected ? '#f4f4f5' : '#ffffff',
+                                                        cursor: 'pointer',
+                                                        display: 'flex',
+                                                        justifyContent: 'space-between',
+                                                        alignItems: 'center',
+                                                    }}
+                                                >
+                                                    <div>
+                                                        <div style={{ fontSize: 13, fontWeight: 600 }}>{dev.name}</div>
+                                                        <div style={{ fontSize: 11, color: '#71717a' }}>{dev.address}</div>
+                                                    </div>
+                                                    {selected && <Badge variant="success" label="Dipilih" />}
+                                                </div>
+                                            );
+                                        })}
+                                    </VStack>
+                                )}
+
+                                <Text size="2xs" color="secondary">
+                                    Pasangkan (pair) printer thermal Bluetooth Anda lewat Pengaturan Bluetooth HP Android terlebih dahulu, lalu tekan <strong>Pindai Printer Paired</strong>.
+                                </Text>
+                            </VStack>
+                        </Card>
+
+                        {/* 6. AI ASISTEN & NOTIFIKASI TELEGRAM / WA OWNER */}
+                        <Card padding={4} elevation="none">
+                            <VStack gap={3}>
+                                <HStack justify="between" align="center" gap={2}>
+                                    <HStack gap={2} align="center" style={{ minWidth: 0, flex: 1 }}>
+                                        <div
+                                            style={{
+                                                width: 34,
+                                                height: 34,
+                                                borderRadius: 10,
+                                                backgroundColor: '#f5f3ff',
+                                                border: '1px solid #ddd6fe',
+                                                color: '#7c3aed',
+                                                display: 'flex',
+                                                alignItems: 'center',
+                                                justifyContent: 'center',
+                                                flexShrink: 0,
+                                            }}
+                                        >
+                                            <Sparkles size={17} />
+                                        </div>
+                                        <VStack gap={0} style={{ minWidth: 0, flex: 1 }}>
+                                            <Heading level={4} weight="semibold">AI Asisten & Alert Owner</Heading>
+                                            <Text size="xsm" color="secondary">
+                                                Atur mesin AI (Lokal/Gemini/OpenAI/Ollama) & Bot Telegram Tutup Shift
+                                            </Text>
+                                        </VStack>
+                                    </HStack>
+                                </HStack>
+
+                                <Divider />
+
+                                <Selector
+                                    label="Provider AI Asisten"
+                                    value={form.aiProvider}
+                                    onChange={(v) =>
+                                        setForm((prev) => ({
+                                            ...prev,
+                                            aiProvider: (v as any) || 'local',
+                                        }))
+                                    }
+                                    options={[
+                                        { value: 'local', label: 'Local Smart Engine (Gratis & 100% Offline)' },
+                                        { value: 'gemini', label: 'Google Gemini API (Cepat & Akurat)' },
+                                        { value: 'openai', label: 'OpenAI / Groq / DeepSeek Compatible' },
+                                        { value: 'ollama', label: 'Ollama Lokal (PC Server Toko)' },
+                                    ]}
+                                    width="100%"
+                                />
+
+                                {form.aiProvider !== 'local' && (
+                                    <>
+                                        <TextInput
+                                            label="Model AI"
+                                            placeholder={
+                                                form.aiProvider === 'gemini'
+                                                    ? 'gemini-2.5-flash'
+                                                    : form.aiProvider === 'ollama'
+                                                    ? 'llama3.2'
+                                                    : 'gpt-4o-mini'
+                                            }
+                                            value={form.aiModel}
+                                            onChange={(v) => setForm((prev) => ({ ...prev, aiModel: v }))}
+                                        />
+                                        {form.aiProvider !== 'ollama' && (
+                                            <TextInput
+                                                label={`API Key${form.hasAiApiKey ? ' (Sudah tersimpan)' : ''}`}
+                                                type="password"
+                                                placeholder={
+                                                    form.hasAiApiKey
+                                                        ? `Tersimpan (${form.aiApiKeyMasked || '••••••••'}) — isi baru untuk mengganti`
+                                                        : 'Masukkan API Key'
+                                                }
+                                                value={form.aiApiKey}
+                                                onChange={(v) => setForm((prev) => ({ ...prev, aiApiKey: v }))}
+                                            />
+                                        )}
+                                        {(form.aiProvider === 'openai' || form.aiProvider === 'ollama') && (
+                                            <TextInput
+                                                label="Base URL (Opsional)"
+                                                placeholder={
+                                                    form.aiProvider === 'ollama'
+                                                        ? 'http://localhost:11434'
+                                                        : 'https://api.openai.com/v1'
+                                                }
+                                                value={form.aiBaseUrl}
+                                                onChange={(v) => setForm((prev) => ({ ...prev, aiBaseUrl: v }))}
+                                            />
+                                        )}
+                                    </>
+                                )}
+
+                                <Divider />
+
+                                <TextInput
+                                    label="Nomor WhatsApp Owner (Laporan Shift)"
+                                    placeholder="0812xxxxxxxx"
+                                    value={form.ownerWhatsapp}
+                                    onChange={(v) => setForm((prev) => ({ ...prev, ownerWhatsapp: v }))}
+                                />
+                                <TextInput
+                                    label={`Telegram Bot Token${form.hasTelegramBotToken ? ' (Tersimpan)' : ''}`}
+                                    type="password"
+                                    placeholder={
+                                        form.hasTelegramBotToken
+                                            ? `Tersimpan (${form.telegramBotTokenMasked || '••••••••'}) — isi baru untuk mengganti`
+                                            : '123456789:AAH...'
+                                    }
+                                    value={form.telegramBotToken}
+                                    onChange={(v) => setForm((prev) => ({ ...prev, telegramBotToken: v }))}
+                                />
+                                <TextInput
+                                    label="Telegram Chat ID Owner"
+                                    placeholder="Contoh: 123456789"
+                                    value={form.telegramChatId}
+                                    onChange={(v) => setForm((prev) => ({ ...prev, telegramChatId: v }))}
+                                />
+
+                                <Switch
+                                    label="Kirim Laporan Tutup Shift Otomatis ke Telegram"
+                                    value={form.telegramNotifyShiftClose}
+                                    onChange={(checked) =>
+                                        setForm((prev) => ({ ...prev, telegramNotifyShiftClose: checked }))
+                                    }
+                                />
+                                <Switch
+                                    label="Kirim Peringatan Anomali Kasir (Selisih/Void) ke Telegram"
+                                    value={form.telegramNotifyAnomaly}
+                                    onChange={(checked) =>
+                                        setForm((prev) => ({ ...prev, telegramNotifyAnomaly: checked }))
+                                    }
+                                />
+
+                                <div
+                                    style={{
+                                        display: 'flex',
+                                        flexDirection: isMobile ? 'column' : 'row',
+                                        justifyContent: 'space-between',
+                                        alignItems: isMobile ? 'stretch' : 'center',
+                                        gap: 8,
+                                        width: '100%',
+                                    }}
+                                >
+                                    <Button
+                                        type="button"
+                                        variant="secondary"
+                                        size={isMobile ? 'md' : 'sm'}
+                                        icon={<Send size={14} />}
+                                        label="Tes Kirim Telegram"
+                                        width={isMobile ? '100%' : undefined}
+                                        isLoading={isTestingTelegram}
+                                        onClick={handleTestTelegram}
+                                    />
+                                    <Button
+                                        type="submit"
+                                        variant="primary"
+                                        icon={<Save size={15} />}
+                                        label="Simpan Semua"
+                                        width={isMobile ? '100%' : undefined}
+                                        isLoading={isSaving}
+                                    />
+                                </div>
                             </VStack>
                         </Card>
                     </Grid>

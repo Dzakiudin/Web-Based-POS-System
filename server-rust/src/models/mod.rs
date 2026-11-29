@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use chrono::NaiveDateTime;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -626,6 +627,10 @@ pub struct CreateStockMovementRequest {
     pub quantity: i32,
     pub reason: Option<String>,
     pub reference: Option<String>,
+    #[serde(rename = "expiryDate")]
+    pub expiry_date: Option<String>,
+    #[serde(rename = "batchNumber")]
+    pub batch_number: Option<String>,
 }
 
 // --- Audit Logs ---

@@ -26,6 +26,10 @@ const Vouchers = lazy(() => import('./pages/Vouchers'));
 const AuditLogs = lazy(() => import('./pages/AuditLogs'));
 const Discounts = lazy(() => import('./pages/Discounts'));
 const Settings = lazy(() => import('./pages/Settings'));
+const AiAssistant = lazy(() => import('./pages/AiAssistant'));
+const Suppliers = lazy(() => import('./pages/Suppliers'));
+const Debts = lazy(() => import('./pages/Debts'));
+const Expenses = lazy(() => import('./pages/Expenses'));
 
 
 const RouteGuard = ({ children, permission }: { children: React.ReactNode, permission: string | string[] }) => (
@@ -59,6 +63,10 @@ function App() {
                     <Route path="vouchers" element={<RouteGuard permission={['discount.manage']}><Vouchers /></RouteGuard>} />
                     <Route path="audit-logs" element={<RouteGuard permission={['activity_log.view', 'audit_log.full']}><AuditLogs /></RouteGuard>} />
                     <Route path="discounts" element={<RouteGuard permission={['discount.manage']}><Discounts /></RouteGuard>} />
+                    <Route path="ai-assistant" element={<RouteGuard permission={['report.view', 'transaction.create']}><AiAssistant /></RouteGuard>} />
+                    <Route path="suppliers" element={<RouteGuard permission={['stock.view', 'stock.in_out', 'product.crud']}><Suppliers /></RouteGuard>} />
+                    <Route path="debts" element={<RouteGuard permission={['customer.select', 'customer.manage', 'transaction.create']}><Debts /></RouteGuard>} />
+                    <Route path="expenses" element={<RouteGuard permission={['report.view', 'cash.reconcile']}><Expenses /></RouteGuard>} />
                     <Route path="settings" element={<RouteGuard permission={['role.manage', 'product.crud']}><Settings /></RouteGuard>} />
                   </Route>
                 </Routes>

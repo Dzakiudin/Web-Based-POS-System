@@ -684,6 +684,25 @@ const CashManagement = () => {
                                                     </span>
                                                 </div>
                                             </div>
+                                            {s.status === 'CLOSED' && (
+                                                <Button
+                                                    variant="ghost"
+                                                    size="sm"
+                                                    width="100%"
+                                                    label="Kirim Ringkasan ke WhatsApp"
+                                                    onClick={async () => {
+                                                        try {
+                                                            const r = await api.get(`/cash-sessions/${s.id}/summary`);
+                                                            const waPhone = String(r.data?.ownerWhatsapp || '').replace(/[^0-9]/g, '');
+                                                            const normPhone = waPhone.startsWith('0') ? `62${waPhone.slice(1)}` : waPhone;
+                                                            const text = encodeURIComponent(r.data?.whatsappText || '');
+                                                            window.open(`https://wa.me/${normPhone}?text=${text}`, '_blank', 'noopener,noreferrer');
+                                                        } catch {
+                                                            toast.error('Gagal menyiapkan ringkasan shift');
+                                                        }
+                                                    }}
+                                                />
+                                            )}
                                         </VStack>
                                     </Card>
                                 );

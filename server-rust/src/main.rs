@@ -74,7 +74,7 @@ async fn static_spa_handler(uri: Uri) -> impl IntoResponse {
                 let candidate = base_canon.join(&path);
                 if let Ok(file_canon) = std::fs::canonicalize(&candidate) {
                     if file_canon.starts_with(&base_canon) && file_canon.is_file() {
-                        if let Ok(data) = std::fs::read(&file_canon) {
+                        if let Ok(data) = tokio::fs::read(&file_canon).await {
                             let mime = mime_guess::from_path(&path).first_or_octet_stream();
                             return (
                                 [
@@ -110,7 +110,7 @@ async fn static_spa_handler(uri: Uri) -> impl IntoResponse {
                 if !dir.is_empty() {
                     let index_path = Path::new(dir).join("index.html");
                     if index_path.is_file() {
-                        if let Ok(data) = std::fs::read(&index_path) {
+                        if let Ok(data) = tokio::fs::read(&index_path).await {
                             return (
                                 [
                                     (header::CONTENT_TYPE, "text/html; charset=utf-8"),
@@ -154,6 +154,16 @@ async fn security_headers_middleware(req: Request, next: Next) -> impl IntoRespo
     headers.insert(
         header::HeaderName::from_static("referrer-policy"),
         HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("geolocation=(), microphone=(), payment=()"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob: https: http:; connect-src 'self' https: http: ws: wss:; frame-ancestors 'none'; base-uri 'self';",
+        ),
     );
     res
 }
@@ -225,6 +235,141 @@ async fn ensure_db_schema_and_indexes(pool: &sqlx::PgPool) {
             source TEXT,
             "updatedAt" TIMESTAMP NOT NULL DEFAULT NOW()
         )"#,
+        // v2.3.0: AI Assistant & Telegram/WA Owner Alert settings
+        r#"ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS "aiProvider" TEXT NOT NULL DEFAULT 'local'"#,
+        r#"ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS "aiApiKey" TEXT"#,
+        r#"ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS "aiModel" TEXT NOT NULL DEFAULT 'gemini-2.5-flash'"#,
+        r#"ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS "aiBaseUrl" TEXT"#,
+        r#"ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS "telegramBotToken" TEXT"#,
+        r#"ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS "telegramChatId" TEXT"#,
+        r#"ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS "telegramNotifyShiftClose" BOOLEAN NOT NULL DEFAULT false"#,
+        r#"ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS "telegramNotifyAnomaly" BOOLEAN NOT NULL DEFAULT false"#,
+        r#"ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS "ownerWhatsapp" TEXT"#,
+        // v2.3.0: Kasbon / Piutang Pelanggan
+        r#"DO $$ BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_enum e
+                JOIN pg_type t ON e.enumtypid = t.oid
+                WHERE t.typname = 'PaymentMethod' AND e.enumlabel = 'KASBON'
+            ) THEN
+                ALTER TYPE "PaymentMethod" ADD VALUE 'KASBON';
+            END IF;
+        END $$"#,
+        r#"ALTER TABLE customers ADD COLUMN IF NOT EXISTS "creditLimit" NUMERIC(12,2) NOT NULL DEFAULT 0"#,
+        r#"CREATE TABLE IF NOT EXISTS customer_debts (
+            id SERIAL PRIMARY KEY,
+            "customerId" INT NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+            "saleId" INT REFERENCES sales(id) ON DELETE SET NULL,
+            "totalAmount" NUMERIC(12,2) NOT NULL,
+            "paidAmount" NUMERIC(12,2) NOT NULL DEFAULT 0,
+            "remainingAmount" NUMERIC(12,2) NOT NULL,
+            status TEXT NOT NULL DEFAULT 'UNPAID',
+            "dueDate" DATE,
+            notes TEXT,
+            "createdAt" TIMESTAMP NOT NULL DEFAULT NOW(),
+            "updatedAt" TIMESTAMP NOT NULL DEFAULT NOW()
+        )"#,
+        r#"CREATE TABLE IF NOT EXISTS debt_payments (
+            id SERIAL PRIMARY KEY,
+            "debtId" INT NOT NULL REFERENCES customer_debts(id) ON DELETE CASCADE,
+            "userId" INT REFERENCES users(id) ON DELETE SET NULL,
+            amount NUMERIC(12,2) NOT NULL,
+            method TEXT NOT NULL DEFAULT 'CASH',
+            notes TEXT,
+            "paidAt" TIMESTAMP NOT NULL DEFAULT NOW()
+        )"#,
+        r#"CREATE INDEX IF NOT EXISTS idx_customer_debts_customer_status ON customer_debts ("customerId", status)"#,
+        // v2.3.0: Suppliers & Purchase Orders (PO)
+        r#"CREATE TABLE IF NOT EXISTS suppliers (
+            id SERIAL PRIMARY KEY,
+            name TEXT NOT NULL,
+            phone TEXT,
+            email TEXT,
+            address TEXT,
+            notes TEXT,
+            "isActive" BOOLEAN NOT NULL DEFAULT true,
+            "createdAt" TIMESTAMP NOT NULL DEFAULT NOW(),
+            "updatedAt" TIMESTAMP NOT NULL DEFAULT NOW()
+        )"#,
+        r#"CREATE TABLE IF NOT EXISTS purchase_orders (
+            id SERIAL PRIMARY KEY,
+            "poNumber" TEXT NOT NULL UNIQUE,
+            "supplierId" INT NOT NULL REFERENCES suppliers(id) ON DELETE RESTRICT,
+            "userId" INT REFERENCES users(id) ON DELETE SET NULL,
+            status TEXT NOT NULL DEFAULT 'ORDERED',
+            "totalAmount" NUMERIC(12,2) NOT NULL DEFAULT 0,
+            notes TEXT,
+            "receivedAt" TIMESTAMP,
+            "createdAt" TIMESTAMP NOT NULL DEFAULT NOW()
+        )"#,
+        r#"CREATE TABLE IF NOT EXISTS purchase_order_items (
+            id SERIAL PRIMARY KEY,
+            "purchaseOrderId" INT NOT NULL REFERENCES purchase_orders(id) ON DELETE CASCADE,
+            "productId" INT NOT NULL REFERENCES products(id) ON DELETE RESTRICT,
+            quantity INT NOT NULL,
+            "unitCost" NUMERIC(12,2) NOT NULL,
+            subtotal NUMERIC(12,2) NOT NULL,
+            "expiryDate" DATE,
+            "batchNumber" TEXT
+        )"#,
+        r#"CREATE INDEX IF NOT EXISTS idx_po_supplier_status ON purchase_orders ("supplierId", status, "createdAt" DESC)"#,
+        // v2.3.0: Operational Expenses (OpEx) for Net Profit (P&L)
+        r#"CREATE TABLE IF NOT EXISTS expenses (
+            id SERIAL PRIMARY KEY,
+            category TEXT NOT NULL DEFAULT 'LAINNYA',
+            description TEXT NOT NULL,
+            amount NUMERIC(12,2) NOT NULL,
+            "expenseDate" DATE NOT NULL DEFAULT CURRENT_DATE,
+            "paymentMethod" TEXT NOT NULL DEFAULT 'CASH',
+            "userId" INT REFERENCES users(id) ON DELETE SET NULL,
+            notes TEXT,
+            "createdAt" TIMESTAMP NOT NULL DEFAULT NOW()
+        )"#,
+        r#"CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses ("expenseDate" DESC)"#,
+        // v2.3.0: Product Batches & Near-Expiry (FEFO)
+        r#"CREATE TABLE IF NOT EXISTS product_batches (
+            id SERIAL PRIMARY KEY,
+            "productId" INT NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+            "batchNumber" TEXT,
+            quantity INT NOT NULL,
+            "remainingQuantity" INT NOT NULL,
+            "expiryDate" DATE NOT NULL,
+            "costPrice" NUMERIC(12,2),
+            "supplierId" INT REFERENCES suppliers(id) ON DELETE SET NULL,
+            notes TEXT,
+            "createdAt" TIMESTAMP NOT NULL DEFAULT NOW()
+        )"#,
+        r#"CREATE INDEX IF NOT EXISTS idx_product_batches_expiry ON product_batches ("expiryDate" ASC, "remainingQuantity")"#,
+        r#"CREATE INDEX IF NOT EXISTS idx_product_batches_product ON product_batches ("productId", "expiryDate" ASC)"#,
+        // Security & Integrity Audit Remediation (v2.3.1)
+        r#"ALTER TABLE customers ADD COLUMN IF NOT EXISTS "isActive" BOOLEAN NOT NULL DEFAULT true"#,
+        r#"ALTER TABLE sale_details ADD COLUMN IF NOT EXISTS "costPrice" NUMERIC(12,2)"#,
+        r#"ALTER TABLE sales ADD COLUMN IF NOT EXISTS "idempotencyKey" TEXT"#,
+        r#"CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_idempotency_key ON sales ("idempotencyKey") WHERE "idempotencyKey" IS NOT NULL"#,
+        r#"CREATE INDEX IF NOT EXISTS idx_debt_payments_debt ON debt_payments ("debtId")"#,
+        r#"CREATE INDEX IF NOT EXISTS idx_po_items_po ON purchase_order_items ("purchaseOrderId")"#,
+        r#"CREATE INDEX IF NOT EXISTS idx_products_barcode ON products (barcode) WHERE barcode IS NOT NULL"#,
+        r#"CREATE INDEX IF NOT EXISTS idx_customers_active ON customers ("isActive", name)"#,
+        r#"CREATE INDEX IF NOT EXISTS idx_customers_phone ON customers (phone) WHERE phone IS NOT NULL"#,
+        // Prevent accidental CASCADE wipe of customer debt ledger on customer deletion
+        r#"DO $$
+        DECLARE
+            fk_name TEXT;
+        BEGIN
+            SELECT conname INTO fk_name
+            FROM pg_constraint
+            WHERE conrelid = 'customer_debts'::regclass
+              AND confrelid = 'customers'::regclass
+              AND contype = 'f'
+              AND confdeltype = 'c'
+            LIMIT 1;
+            IF fk_name IS NOT NULL THEN
+                EXECUTE format('ALTER TABLE customer_debts DROP CONSTRAINT %I', fk_name);
+                ALTER TABLE customer_debts
+                    ADD CONSTRAINT customer_debts_customer_id_fkey
+                    FOREIGN KEY ("customerId") REFERENCES customers(id) ON DELETE RESTRICT;
+            END IF;
+        END $$"#,
     ];
 
     for sql in statements {
@@ -346,19 +491,66 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     ensure_db_schema_and_indexes(&pool).await;
 
+    let http_client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .pool_max_idle_per_host(10)
+        .build()?;
+
     let shared_state = Arc::new(state::AppState {
         db: pool,
         jwt_secret,
         uploads_dir: uploads_dir.clone(),
         failed_logins: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        http_client,
     });
 
     // Ensure uploads directory exists
     std::fs::create_dir_all(&uploads_dir).ok();
 
-    // CORS configuration: mirror request origin & headers, allow all standard methods with credentials
+    // CORS configuration: allowlist explicit ALLOWED_ORIGINS + localhost/Capacitor/LAN POS origins
+    let configured_origins: Vec<String> = std::env::var("ALLOWED_ORIGINS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().trim_end_matches('/').to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
     let cors = CorsLayer::new()
-        .allow_origin(AllowOrigin::mirror_request())
+        .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _parts| {
+            let Ok(origin_str) = origin.to_str() else {
+                return false;
+            };
+            let norm = origin_str.trim().trim_end_matches('/').to_lowercase();
+            if configured_origins.iter().any(|o| o == "*" || o == &norm) {
+                return true;
+            }
+            if norm == "capacitor://localhost"
+                || norm == "ionic://localhost"
+                || norm == "https://localhost"
+                || norm == "http://localhost"
+                || norm.starts_with("http://localhost:")
+                || norm.starts_with("https://localhost:")
+                || norm.starts_with("http://127.0.0.1:")
+                || norm == "http://127.0.0.1"
+            {
+                return true;
+            }
+            // Allow local LAN POS terminals (RFC1918 private networks)
+            if let Ok(parsed) = reqwest::Url::parse(&norm) {
+                if let Some(host) = parsed.host_str() {
+                    if let Ok(std::net::IpAddr::V4(v4)) = host.parse::<std::net::IpAddr>() {
+                        if v4.is_private() || v4.is_loopback() {
+                            return true;
+                        }
+                    }
+                    if host.ends_with(".ngrok-free.dev") || host.ends_with(".ngrok-free.app") {
+                        return configured_origins.is_empty()
+                            || configured_origins.iter().any(|o| o.contains(host));
+                    }
+                }
+            }
+            false
+        }))
         .allow_methods([
             Method::GET,
             Method::POST,
@@ -445,7 +637,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/active", get(handlers::cash::get_active_session))
         .route("/open", post(handlers::cash::open_session))
         .route("/:id/close", post(handlers::cash::close_session))
-        .route("/:id/movement", post(handlers::cash::add_movement));
+        .route("/:id/movement", post(handlers::cash::add_movement))
+        .route("/:id/summary", get(handlers::ai::get_shift_summary_report));
 
     // 9. Report routes
     let report_routes = Router::new()
@@ -453,13 +646,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/daily", get(handlers::report::get_daily_sales))
         .route("/sales", get(handlers::report::get_sales_report))
         .route("/top-products", get(handlers::report::get_top_products))
-        .route("/peak-hours", get(handlers::report::get_peak_hours));
+        .route("/peak-hours", get(handlers::report::get_peak_hours))
+        .route("/pnl", get(handlers::expense::get_pnl_report));
 
-    // 10. Stock routes
+    // 10. Stock & Expiry Batch routes
     let stock_routes = Router::new()
         .route("/", get(handlers::stock::get_stock_movements))
         .route("/low-stock", get(handlers::stock::get_low_stock_products))
-        .route("/", post(handlers::stock::create_stock_movement));
+        .route("/", post(handlers::stock::create_stock_movement))
+        .route("/batches", get(handlers::stock::get_product_batches))
+        .route("/batches", post(handlers::stock::create_product_batch))
+        .route("/batches/:id", delete(handlers::stock::delete_product_batch));
 
     // 11. Audit routes
     let audit_routes = Router::new().route("/", get(handlers::audit::get_audit_logs));
@@ -490,11 +687,72 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             delete(handlers::settings::delete_setting_image),
         );
 
+    // 14. Supplier & Purchase Order routes
+    let supplier_routes = Router::new()
+        .route("/", get(handlers::supplier::get_suppliers))
+        .route("/", post(handlers::supplier::create_supplier))
+        .route("/:id", put(handlers::supplier::update_supplier))
+        .route("/:id", delete(handlers::supplier::delete_supplier))
+        .route("/purchase-orders", get(handlers::supplier::get_purchase_orders))
+        .route("/purchase-orders", post(handlers::supplier::create_purchase_order))
+        .route("/purchase-orders/:id/receive", post(handlers::supplier::receive_purchase_order))
+        .route("/purchase-orders/:id/cancel", post(handlers::supplier::cancel_purchase_order));
+
+    // 15. Kasbon / Customer Debts routes
+    let debt_routes = Router::new()
+        .route("/", get(handlers::debt::get_debts))
+        .route("/", post(handlers::debt::create_debt))
+        .route("/:id/pay", post(handlers::debt::pay_debt))
+        .route("/customer/:customerId/limit", put(handlers::debt::update_customer_credit_limit));
+
+    // 16. Expenses / OpEx routes
+    let expense_routes = Router::new()
+        .route("/", get(handlers::expense::get_expenses))
+        .route("/", post(handlers::expense::create_expense))
+        .route("/:id", delete(handlers::expense::delete_expense));
+
+    // 17. AI Assistant, Market Basket, Anomaly & Telegram routes
+    let ai_routes = Router::new()
+        .route("/chat", post(handlers::ai::ai_chat))
+        .route("/insights", get(handlers::ai::get_ai_insights))
+        .route("/cart-suggestions", post(handlers::ai::get_cart_suggestions))
+        .route("/anomalies", get(handlers::ai::get_anomalies))
+        .route("/telegram/test", post(handlers::ai::test_telegram_notification));
+
     let app_version = env!("CARGO_PKG_VERSION");
 
     // Combine all API routers
     let api_routes = Router::new()
-        .route("/health", get(move || async move { axum::Json(serde_json::json!({ "status": "ok", "app": "POS System Pro Max", "version": app_version })) }))
+        .route(
+            "/health",
+            get(
+                move |axum::extract::State(st): axum::extract::State<state::SharedState>| async move {
+                    match sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&st.db).await {
+                        Ok(_) => (
+                            StatusCode::OK,
+                            axum::Json(serde_json::json!({
+                                "status": "ok",
+                                "database": "connected",
+                                "app": "POS System Pro Max",
+                                "version": app_version
+                            })),
+                        ),
+                        Err(e) => {
+                            tracing::error!("Healthcheck DB failure: {:?}", e);
+                            (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                axum::Json(serde_json::json!({
+                                    "status": "degraded",
+                                    "database": "disconnected",
+                                    "app": "POS System Pro Max",
+                                    "version": app_version
+                                })),
+                            )
+                        }
+                    }
+                },
+            ),
+        )
         .route("/app/version", get(move || async move {
             let download_url = format!(
                 "https://github.com/Dzakiudin/Web-Based-POS-System/releases/download/v{}/toko-aznun-v{}.apk",
@@ -502,8 +760,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             axum::Json(serde_json::json!({
                 "version": app_version,
-                "releaseDate": "2026-11-27",
-                "releaseNotes": "• Optimisasi Mobile UI/UX Menyeluruh: tata letak kartu Voucher mobile (pengganti tabel terpotong), badge stok overlay pada kartu Produk, KPI StatCard tidak terpotong, filter Audit Logs 2 kolom sejajar, dan target sentuh tombol ikon lebih nyaman.\n• Konsistensi Tombol Header Mobile: posisi & jarak atas-bawah tombol utama (Tambah Produk, Tambah Kategori, Sesuaikan Stok, Tambah Diskon, Tambah Pelanggan, Tambah Karyawan) diseragamkan presisi mengikuti tombol Buat Voucher.\n• Perbaikan Drawer Notifikasi & Pengaturan Mobile: tombol tutup (X) eksplisit pada panel notifikasi, badge jumlah akun Pengaturan tidak terpotong, serta footer modal penuh di layar kecil.",
+                "releaseDate": "2026-11-30",
+                "releaseNotes": "• AI Asisten Owner & Analitik Cerdas: tanya data omzet, laba bersih, stok, kasbon, dan jam ramai langsung pakai Bahasa Indonesia (Local Smart Engine offline + dukungan Gemini/OpenAI/Ollama).\n• Rekomendasi Bundling & Cross-Sell (Market Basket Analysis): saran upsell otomatis di Kasir, pasangan bundling, prediksi hari habis stok, dan deteksi produk slow-moving.\n• Supplier & Purchase Order (PO) + Kasbon/Piutang Pelanggan: terima PO otomatis tambah stok & hitung HPP rata-rata, checkout metode Kasbon dengan limit kredit, cicilan, dan tagih via WhatsApp.\n• Laporan Laba Rugi (P&L) & Pengeluaran Operasional (OpEx) + Pelacakan Batch Kedaluwarsa (FEFO) dengan peringatan 30 hari.\n• Printer Thermal Bluetooth ESC/POS Native Android (58mm/80mm) & Notifikasi Tutup Shift Otomatis + Deteksi Anomali Kasir ke Telegram/WhatsApp Owner.",
                 "downloadUrl": download_url
             }))
         }))
@@ -519,7 +777,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .nest("/stock-movements", stock_routes)
         .nest("/audit-logs", audit_routes)
         .nest("/users", user_routes)
-        .nest("/settings", settings_routes);
+        .nest("/settings", settings_routes)
+        .nest("/suppliers", supplier_routes)
+        .nest("/debts", debt_routes)
+        .nest("/expenses", expense_routes)
+        .nest("/ai", ai_routes);
 
     // Root app with embedded assets, security headers, 5MB body limit & gzip/brotli compression
     let app = Router::new()

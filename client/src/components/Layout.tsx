@@ -25,6 +25,9 @@ import {
     Sparkles,
     Settings,
     X,
+    Truck,
+    HandCoins,
+    Receipt,
 } from 'lucide-react';
 import { AppShell } from '@astryxdesign/core/AppShell';
 import { SideNav } from '@astryxdesign/core/SideNav';
@@ -75,7 +78,11 @@ const QUICK_ROUTES = [
     { path: '/discounts', label: 'Aturan Diskon', desc: 'Harga grosir, paket kardus & promo' },
     { path: '/employees', label: 'Data Karyawan', desc: 'Kelola akun kasir & admin' },
     { path: '/audit-logs', label: 'Audit Logs', desc: 'Riwayat aktivitas keamanan' },
-    { path: '/settings', label: 'Pengaturan Aplikasi', desc: 'Nama aplikasi, logo, QRIS, rekening & struk' },
+    { path: '/ai-assistant', label: 'AI Asisten & Analitik', desc: 'Tanya data toko, bundling & anomali kasir' },
+    { path: '/suppliers', label: 'Supplier & PO', desc: 'Daftar agen, kulakan & HPP rata-rata' },
+    { path: '/debts', label: 'Kasbon & Piutang', desc: 'Catat kasbon pelanggan, cicilan & tagih WA' },
+    { path: '/expenses', label: 'Laba Rugi & Biaya', desc: 'Pengeluaran operasional (OpEx) & net profit' },
+    { path: '/settings', label: 'Pengaturan Aplikasi', desc: 'Nama aplikasi, logo, QRIS, AI, Bluetooth & Bot' },
 ];
 
 const PAGE_TITLES: Record<string, string> = {
@@ -92,6 +99,10 @@ const PAGE_TITLES: Record<string, string> = {
     vouchers: 'Voucher & Promo',
     'audit-logs': 'Audit Logs',
     discounts: 'Aturan Diskon',
+    'ai-assistant': 'AI Asisten',
+    suppliers: 'Supplier & PO',
+    debts: 'Kasbon & Piutang',
+    expenses: 'Laba Rugi & Biaya',
     settings: 'Pengaturan Aplikasi',
 };
 
@@ -219,23 +230,39 @@ const Layout = () => {
     useEffect(() => {
         const fetchAlertsAndShift = async () => {
             try {
-                const [prodRes, shiftRes] = await Promise.allSettled([
-                    api.get('/products'),
+                const [lowStockRes, shiftRes, expRes] = await Promise.allSettled([
+                    api.get('/stock-movements/low-stock'),
                     api.get('/cash-sessions/active'),
+                    api.get('/stock-movements/batches', { params: { days: 30 } }),
                 ]);
 
-                if (prodRes.status === 'fulfilled') {
-                    const products = Array.isArray(prodRes.value.data) ? prodRes.value.data : [];
-                    const lowStock = products.filter((p: any) => p.stock <= (p.minStock ?? 5));
-                    setNotifications(
-                        lowStock.map((p: any) => ({
+                const combinedNotifs: Notification[] = [];
+
+                if (expRes.status === 'fulfilled') {
+                    const batches = Array.isArray(expRes.value.data?.batches) ? expRes.value.data.batches : [];
+                    batches.slice(0, 8).forEach((b: any) => {
+                        combinedNotifs.push({
+                            id: `exp-${b.id}`,
+                            title: b.daysLeft < 0 ? 'Batch Kedaluwarsa!' : 'Mendekati Kedaluwarsa',
+                            message: `${b.product?.name || 'Produk'} (${b.remainingQuantity} pcs) · Exp ${b.expiryDate}`,
+                            time: b.daysLeft < 0 ? `Lewat ${Math.abs(b.daysLeft)} hari` : `${b.daysLeft} hari lagi`,
+                        });
+                    });
+                }
+
+                if (lowStockRes.status === 'fulfilled') {
+                    const lowStock = Array.isArray(lowStockRes.value.data) ? lowStockRes.value.data : [];
+                    lowStock.forEach((p: any) => {
+                        combinedNotifs.push({
                             id: `stock-${p.id}`,
                             title: 'Stok Rendah',
                             message: `${p.name} hanya tersisa ${p.stock} item`,
                             time: 'Baru saja',
-                        }))
-                    );
+                        });
+                    });
                 }
+
+                setNotifications(combinedNotifs);
 
                 const activeShift = shiftRes.status === 'fulfilled' ? (shiftRes.value.data?.id ? shiftRes.value.data : shiftRes.value.data?.session) : null;
                 if (activeShift && activeShift.id) {
@@ -715,7 +742,8 @@ const Layout = () => {
                             {[
                                 { path: '/products', label: 'Daftar Produk', sub: 'Katalog & SKU', icon: Package, bg: '#f5f3ff', color: '#7c3aed' },
                                 { path: '/categories', label: 'Kategori', sub: 'Grup Menu', icon: Tags, bg: '#ecfeff', color: '#0891b2' },
-                                { path: '/inventory', label: 'Manajemen Stok', sub: 'Log & Opname', icon: Warehouse, bg: '#fffbeb', color: '#d97706' },
+                                { path: '/inventory', label: 'Manajemen Stok', sub: 'Stok & Expired', icon: Warehouse, bg: '#fffbeb', color: '#d97706' },
+                                { path: '/suppliers', label: 'Supplier & PO', sub: 'Kulakan & HPP', icon: Truck, bg: '#f0f9ff', color: '#0284c7' },
                                 { path: '/discounts', label: 'Aturan Diskon', sub: 'Grosir & Promo', icon: Percent, bg: '#fff7ed', color: '#ea580c' },
                                 { path: '/vouchers', label: 'Voucher Belanja', sub: 'Kupon Kasir', icon: Ticket, bg: '#f0fdfa', color: '#0d9488' },
                             ].map((m) => {
@@ -770,6 +798,9 @@ const Layout = () => {
                         </Text>
                         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 8 }}>
                             {[
+                                { path: '/ai-assistant', label: 'AI Asisten', sub: 'Tanya Data & Bundling', icon: Sparkles, bg: '#f5f3ff', color: '#7c3aed' },
+                                { path: '/debts', label: 'Kasbon', sub: 'Piutang & Cicilan', icon: HandCoins, bg: '#fffbeb', color: '#d97706' },
+                                { path: '/expenses', label: 'Laba Rugi', sub: 'OpEx & Net Profit', icon: Receipt, bg: '#fef2f2', color: '#dc2626' },
                                 { path: '/customers', label: 'Pelanggan CRM', sub: 'Poin & Member', icon: Users, bg: '#eff6ff', color: '#2563eb' },
                                 { path: '/cash-management', label: 'Arus Kas', sub: 'Shift & Laci', icon: Wallet, bg: '#ecfdf5', color: '#059669' },
                                 { path: '/employees', label: 'Karyawan', sub: 'Staff & Kasir', icon: UserCog, bg: '#eef2ff', color: '#4f46e5' },

@@ -25,6 +25,7 @@ pub struct ValidatePromoPayload {
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct WholesaleRule {
     pub id: i32,
+    #[allow(dead_code)]
     pub name: String,
     #[sqlx(rename = "minQuantity")]
     pub min_quantity: i32,
@@ -33,6 +34,7 @@ pub struct WholesaleRule {
     #[sqlx(rename = "pricingMode")]
     pub pricing_mode: String,
     pub value: Decimal,
+    #[allow(dead_code)]
     #[sqlx(rename = "unitLabel")]
     pub unit_label: Option<String>,
 }
@@ -797,6 +799,11 @@ pub async fn validate_promo_code(
         }
 
         let now = chrono::Local::now().naive_local();
+        if discount.start_date > now {
+            return Err(AppError::BadRequest(
+                "Promo ini belum dimulai".to_string(),
+            ));
+        }
         if let Some(end) = discount.end_date {
             if end < now {
                 return Err(AppError::BadRequest("Promo ini sudah berakhir".to_string()));
