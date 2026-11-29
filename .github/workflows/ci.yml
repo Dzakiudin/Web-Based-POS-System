@@ -30,15 +30,36 @@ jobs:
         run: npm audit --omit=dev --audit-level=high
 
   backend-test:
-    name: Rust Unit Tests
+    name: Rust Unit Tests (SQLx Verified)
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: server-rust
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_password
+          POSTGRES_DB: pos_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Run cargo test (offline sqlx mode where applicable)
+      - name: Prepare PostgreSQL schema for SQLx compile-time checks
         env:
-          SQLX_OFFLINE: "true"
-        run: cargo test --no-fail-fast || cargo check --tests
+          PGPASSWORD: ci_password
+        run: |
+          psql -h 127.0.0.1 -U postgres -d pos_db -f seed_100days.sql > /dev/null
+      - name: Prepare placeholder client/dist for RustEmbed
+        run: |
+          mkdir -p client/dist
+          echo "<!doctype html><html><body>CI</body></html>" > client/dist/index.html
+      - name: Run cargo test
+        working-directory: server-rust
+        env:
+          DATABASE_URL: postgresql://postgres:ci_password@127.0.0.1:5432/pos_db
+        run: cargo test -- --nocapture
